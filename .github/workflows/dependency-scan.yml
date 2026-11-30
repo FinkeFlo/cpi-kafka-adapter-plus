@@ -61,7 +61,7 @@ jobs:
       # Pinned to a commit, as the action's README recommends: a tag can later point to other
       # code. Dependabot updates the pin together with the version comment.
       - name: Scan for known vulnerabilities (Grype)
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           path: target/dependency-scan
           fail-build: true
