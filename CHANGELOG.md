@@ -7,7 +7,7 @@ and the project follows [Semantic Versioning](https://semver.org/). See
 [VERSIONING.md](https://github.com/finkeflo/cpi-kafka-adapter-plus/blob/main/VERSIONING.md) for how the adapter version maps to SAP CPI
 iFlow compatibility.
 
-## [Unreleased]
+## [1.6.1] - 2026-12-15
 ### Added
 - Sender: the tenant trace reports repeated rebalance failures (`consumer.rebalance.failing`), excessive gaps between polls (`consumer.poll.intervalExceeded`) and a poll still running at shutdown (`consumer.stop.pollStillRunning`). See issue #325.
 - Sender: the trace context headers `traceparent`, `tracestate` and `sap-passport` of a record are set on the message under their own name as well, not only as `kafka.header.<name>`, so a flow can use and pass them on without mapping. A valid `traceparent` also puts its W3C trace ID into the MPL as the custom header property `KafkaAdapterTraceId`, so Message Monitoring finds the message by the trace ID of an OpenTelemetry tool; a batch carries the distinct trace IDs of its records, at most 50. See issue #168.
