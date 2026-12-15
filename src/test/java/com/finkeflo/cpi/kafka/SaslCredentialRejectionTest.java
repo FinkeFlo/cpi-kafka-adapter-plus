@@ -96,6 +96,21 @@ public class SaslCredentialRejectionTest {
     }
 
     @Test
+    public void aLongIntervalSenderDoesNotRepeatItsInitFailureOnEveryKeepAliveTick() throws Exception {
+        CpiKafkaPlusEndpoint endpoint = endpoint("groupId=g&credentialAlias=kafka-user&pollingIntervalSeconds=900");
+        CpiKafkaPlusConsumer consumer = new CpiKafkaPlusConsumer(endpoint, exchange -> { });
+        setField(CpiKafkaPlusConsumer.class, consumer, "tracingHelper", new AdapterTracingHelper(endpoint));
+
+        String first = ownRecords(capture(() -> Assert.assertEquals(0, consumer.poll())));
+        String nextTick = ownRecords(capture(() -> Assert.assertEquals(0, consumer.poll())));
+
+        Assert.assertTrue(first, first.contains("consumer.init.failed") && first.contains("max.poll.interval.ms="));
+        Assert.assertFalse(nextTick, nextTick.contains("consumer.init.failed")
+                || nextTick.contains("max.poll.interval.ms=") || nextTick.contains("group.instance.id")
+                || nextTick.contains("kafkaConsumer is null"));
+    }
+
+    @Test
     public void theSenderFailsItsConnectNamingTheAlias() throws Exception {
         CpiKafkaPlusEndpoint endpoint = endpoint("groupId=g&credentialAlias=kafka-user");
         CpiKafkaPlusConsumer consumer = new CpiKafkaPlusConsumer(endpoint, exchange -> { });
