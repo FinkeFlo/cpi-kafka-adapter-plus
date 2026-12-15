@@ -29,11 +29,24 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import org.apache.camel.Exchange;
 import org.apache.camel.Processor;
 import org.apache.camel.impl.DefaultCamelContext;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.ConsumerGroupDescription;
+import org.apache.kafka.clients.admin.MemberDescription;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.GroupState;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -132,6 +145,101 @@ public class KeepAlivePollIT {
         } finally {
             consumer2.doStop();
         }
+    }
+
+    @Test
+    public void firstTickAfterTenSecondsOnlyKeepsAlive() throws Exception {
+        String topic = "it-timing-" + System.nanoTime();
+        KafkaTestInfrastructure.createTopic(topic, 1);
+        KafkaTestInfrastructure.produceStringMessages(topic, List.of("a", "b"), List.of("first", "second"));
+        CpiKafkaPlusEndpoint endpoint = scheduledEndpoint(topic, 11);
+        List<Long> times = new CopyOnWriteArrayList<>();
+        List<String> values = new CopyOnWriteArrayList<>();
+        CpiKafkaPlusConsumer consumer = (CpiKafkaPlusConsumer) endpoint.createConsumer(exchange -> {
+            times.add(System.nanoTime());
+            values.add(exchange.getIn().getBody(String.class));
+        });
+        try {
+            consumer.start();
+            await().atMost(Duration.ofSeconds(50)).until(() -> values.size() >= 2);
+            Assert.assertEquals(List.of("first", "second"), values);
+            long gapMs = TimeUnit.NANOSECONDS.toMillis(times.get(1) - times.get(0));
+            Assert.assertTrue("expected two fixed-delay ticks, got " + gapMs + "ms",
+                    gapMs >= 20_000 && gapMs < 30_000);
+        } finally {
+            consumer.stop();
+        }
+    }
+
+    @Test
+    public void staggeredStaticMembersKeepTheirIdsAndReduceLag() throws Exception {
+        String topic = "it-staggered-" + System.nanoTime();
+        KafkaTestInfrastructure.createTopic(topic, 1);
+        List<String> backlog = List.of("a", "b", "c", "d");
+        KafkaTestInfrastructure.produceStringMessages(topic, backlog, backlog);
+        CpiKafkaPlusEndpoint endpoint = scheduledEndpoint(topic, 60);
+        String group = endpoint.getGroupId();
+        TopicPartition partition = new TopicPartition(topic, 0);
+        CpiKafkaPlusConsumer first = member(endpoint, "first");
+        CpiKafkaPlusConsumer second = member(endpoint, "second");
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                KafkaTestInfrastructure.getBootstrapServers()))) {
+            first.start();
+            await().atMost(Duration.ofSeconds(25)).until(() -> committed(admin, group, partition) == 1);
+            // With the old 60 s delay, the second poll returns before the first member
+            // rejoins at 60 s, then waits past the 30 s session timeout to sync.
+            second.setInitialDelay(36_000);
+            second.start();
+            Set<String> ids = await().atMost(Duration.ofSeconds(65))
+                    .pollInterval(Duration.ofSeconds(1))
+                    .until(() -> stableMembers(admin, group), members -> members.size() == 2);
+            // Watch for longer than a session timeout, across the next emit.
+            await().during(Duration.ofSeconds(32)).atMost(Duration.ofSeconds(40))
+                    .pollInterval(Duration.ofSeconds(1))
+                    .until(() -> ids.equals(stableMembers(admin, group)));
+            long offset = committed(admin, group, partition);
+            Assert.assertEquals("one more record committed, lag falls from 3 to 2",
+                    2, backlog.size() - offset);
+        } finally {
+            second.stop();
+            first.stop();
+        }
+    }
+
+    private CpiKafkaPlusEndpoint scheduledEndpoint(String topic, int interval) {
+        return (CpiKafkaPlusEndpoint) ctx.getEndpoint(KafkaTestInfrastructure.buildEndpointUri(
+                topic, "grp-" + topic, Map.of("pollingIntervalSeconds", Integer.toString(interval),
+                        "batchMode", "false", "maxPollRecords", "1", "commitStrategy", "BATCH_COMPLETE")));
+    }
+
+    private CpiKafkaPlusConsumer member(CpiKafkaPlusEndpoint endpoint, String instance) {
+        CpiKafkaPlusConsumer member = new CpiKafkaPlusConsumer(endpoint, exchange -> {}) {
+            @Override
+            Properties buildConsumerProperties() {
+                Properties props = super.buildConsumerProperties();
+                props.put(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, instance);
+                return props;
+            }
+        };
+        member.setInitialDelay(0);
+        member.setDelay(CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(endpoint.getPollingIntervalSeconds()) * 1000);
+        member.setUseFixedDelay(true);
+        return member;
+    }
+
+    private static long committed(Admin admin, String group, TopicPartition partition) throws Exception {
+        OffsetAndMetadata offset = admin.listConsumerGroupOffsets(group)
+                .partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS).get(partition);
+        return offset == null ? -1 : offset.offset();
+    }
+
+    private static Set<String> stableMembers(Admin admin, String group) throws Exception {
+        ConsumerGroupDescription description = admin.describeConsumerGroups(List.of(group))
+                .describedGroups().get(group).get(5, TimeUnit.SECONDS);
+        if (description.groupState() != GroupState.STABLE) {
+            return Set.of();
+        }
+        return description.members().stream().map(MemberDescription::consumerId).collect(Collectors.toSet());
     }
 
     private CpiKafkaPlusConsumer createConsumer(String topic, String groupId,

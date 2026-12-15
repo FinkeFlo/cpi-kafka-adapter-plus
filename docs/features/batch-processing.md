@@ -23,7 +23,7 @@ flowchart TD
 
 | Parameter | Default | Description |
 |---|---|---|
-| **Polling Interval (Seconds)** | 5 | Wait time between poll cycles |
+| **Polling Interval (Seconds)** | 5 | Minimum wait between processing cycles |
 
 ### 2. Kafka poll - how many records are fetched per poll
 
@@ -91,7 +91,9 @@ The **Consumption Mode** (`consumptionMode`) parameter switches between two sche
 
 ### SCHEDULED (default)
 
-The consumer fires on a fixed timer defined by **Polling Interval (Seconds)** (`pollingIntervalSeconds`). After each poll-and-process cycle the adapter waits the configured interval before polling again. This is the classic behaviour described in the rest of this page.
+**Polling Interval (Seconds)** (`pollingIntervalSeconds`) is a minimum, measured from the end of the previous processing cycle, including any drain polls. The scheduler waits the configured interval or 10 seconds, whichever is shorter, **after** each tick finishes. The first tick at or beyond the minimum starts the next processing cycle.
+
+Earlier ticks poll Kafka for up to one second to complete group joins. They pause assigned partitions and rewind any records fetched from newly assigned partitions rather than delivering them to the iFlow. For example, with an 11-second interval the tick at 10 seconds only keeps the group alive. The next processing cycle normally starts after about 20–21 seconds, not 11. Allow for this when sizing **Max Poll Records** for the incoming rate.
 
 ### STREAMING
 

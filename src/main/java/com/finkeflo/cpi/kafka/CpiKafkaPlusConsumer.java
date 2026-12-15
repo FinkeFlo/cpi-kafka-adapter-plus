@@ -23,6 +23,7 @@ package com.finkeflo.cpi.kafka;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -70,8 +71,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private static final long FENCED_COOLDOWN_MAX_MS = 120_000L;
     /** Randomised +/- spread added to the cooldown so multiple fenced consumers on the same node don't retry in lockstep. */
     private static final long FENCED_COOLDOWN_JITTER_MS = 10_000L;
-    /** Camel-Scheduler-Takt zwischen zwei poll()-Aufrufen, wenn pollingIntervalSeconds groesser ist. */
-    private static final long KEEP_ALIVE_INTERVAL_SECONDS = 60L;
+    // A pending Classic join needs another poll well within the 30 s session (#325).
+    private static final long KEEP_ALIVE_INTERVAL_SECONDS = 10L;
     /** Poll-Timeout des Keep-Alive-Polls — kurz, treibt nur den Coordinator-Roundtrip. */
     private static final long KEEP_ALIVE_POLL_TIMEOUT_MS = 1000L;
     /** Minimum gap between two WARN lines for a keep-alive poll that keeps failing during an auto-pause. */
@@ -93,6 +94,9 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private final CpiKafkaPlusEndpoint endpoint;
     // Volatile: written by the poll thread, read by doStop() on another thread (#176).
     private volatile KafkaConsumer<byte[], byte[]> kafkaConsumer;
+    private volatile Thread pollThread;
+    private long lastPollStartedMs;
+    private final RebalanceHealthMonitor rebalanceHealth = new RebalanceHealthMonitor();
     private int consecutivePollFailures = 0;
     private long firstPollFailureMs = 0L;
     /** 0 = not in a fenced-instance cooldown; otherwise the epoch ms until which poll() is skipped. */
@@ -373,7 +377,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      * or interrupt), so {@link #isPolling()} turning {@code false} means the poll thread has
      * released the consumer.
      */
-    private void waitForPollingToStop(long timeoutMs) {
+    void waitForPollingToStop(long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (isPolling() && System.currentTimeMillis() < deadline) {
             try {
@@ -384,8 +388,25 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             }
         }
         if (isPolling()) {
-            LOG.warn("[CPI-KAFKA-PLUS-DIAG] doStop: poll thread still in poll() after {}ms; "
-                    + "proceeding to close may log an unsafe-access warning", timeoutMs);
+            Thread thread = pollThread;
+            AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.stop.pollStillRunning")
+                    .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                    .with("timeoutMs", timeoutMs).with("interrupted", Thread.currentThread().isInterrupted())
+                    .with("thread", thread == null ? null : thread.getName())
+                    .with("stack", pollStack(thread))
+                    .with("consequence", "closing the consumer may race with the running poll"));
+        }
+    }
+
+    private static String pollStack(Thread thread) {
+        if (thread == null) {
+            return "unavailable";
+        }
+        try {
+            StackTraceElement[] frames = thread.getStackTrace();
+            return Arrays.toString(Arrays.copyOf(frames, Math.min(8, frames.length)));
+        } catch (SecurityException denied) {
+            return "unavailable";
         }
     }
 
@@ -475,6 +496,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             RebalanceLogger rebalanceListener = new RebalanceLogger(
                     endpoint.getGroupId(), endpoint.getEffectiveTopic(), commitHook);
             kafkaConsumer.subscribe(topics, rebalanceListener);
+            lastPollStartedMs = 0L;
+            rebalanceHealth.bind(kafkaConsumer, props.getProperty(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG));
             LOG.debug("[CPI-KAFKA-PLUS-DIAG] ensureInitialized: KafkaConsumer created and subscribed to {} topic(s): {}",
                     topics.size(), topics);
             return true;
@@ -540,6 +563,15 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
     @Override
     protected int poll() throws Exception {
+        pollThread = Thread.currentThread();
+        try {
+            return pollOnce();
+        } finally {
+            pollThread = null;
+        }
+    }
+
+    private int pollOnce() throws Exception {
         if (stoppedByErrorPolicy) {
             logStoppedByErrorReminderIfDue();
             return 0;
@@ -554,8 +586,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: kafkaConsumer is null (init failed), skipping poll");
             return 0;
         }
+        long now = System.currentTimeMillis();
         if (circuitBreaker != null
                 && circuitBreaker.handlePausedState(kafkaConsumer, this::handleAutoPauseKeepAliveFailure)) {
+            pollStarted(now);
+            rebalanceHealth.sample(kafkaConsumer, endpoint, System.currentTimeMillis());
             return 0;
         }
 
@@ -583,8 +618,29 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             }
             return processed;
         }
+        pollStarted(now);
         keepAlivePoll();
+        rebalanceHealth.sample(kafkaConsumer, endpoint, System.currentTimeMillis());
         return 0;
+    }
+
+    void pollStarted(long now) {
+        checkPollInterval(now, null);
+        lastPollStartedMs = now;
+    }
+
+    private void checkPollInterval(long now, PollProgress progress) {
+        long elapsed = now - lastPollStartedMs;
+        if (lastPollStartedMs == 0L || elapsed <= maxPollIntervalMs()) {
+            return;
+        }
+        AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.poll.intervalExceeded")
+                .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                .with("elapsedMs", elapsed).with("maxPollIntervalMs", maxPollIntervalMs())
+                .with("phase", progress == null ? "betweenPolls" : "processing")
+                .withOptional("partitions", progress == null ? null : progress.partitions())
+                .with("consequence", "partitions may be reassigned and records delivered again"));
+        lastPollStartedMs = 0L; // Do not report a slow exchange again on the next tick.
     }
 
     /**
@@ -662,6 +718,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
             // Kafka's max.poll.interval.ms runs from the poll() call (#192).
             long pollStartedMs = System.currentTimeMillis();
+            pollStarted(pollStartedMs);
             ConsumerRecords<byte[], byte[]> records = pollKafkaRecords();
             if (records == null) {
                 break; // wakeup received
@@ -787,6 +844,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      * out of time before the next retry of a record waits until that retry is due instead.
      */
     private void settlePoll(PollProgress progress) {
+        checkPollInterval(System.currentTimeMillis(), progress);
         try {
             BundleBackedClassLoader.runWithBundleClassLoader(getClass(),
                     () -> recordProcessor.rewind(kafkaConsumer, progress));
@@ -1095,6 +1153,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
                 throw (Exception) t;
             }
             throw new RuntimeException("Non-Exception Throwable from poll: " + t.getClass().getName(), t);
+        } finally {
+            rebalanceHealth.sample(kafkaConsumer, endpoint, System.currentTimeMillis());
         }
     }
 
@@ -1408,15 +1468,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         return maxPollIntervalMs() / 2L;
     }
 
-    /**
-     * Effektiver Camel-Scheduler-Takt: das Minimum aus dem konfigurierten
-     * {@code pollingIntervalSeconds} und dem Keep-Alive-Takt. Bei
-     * {@code pollingIntervalSeconds <= 60} tickt der Scheduler unveraendert wie
-     * bisher; bei laengeren Intervallen tickt er alle 60 s, damit poll() das
-     * Kafka-Group-Protokoll regelmaessig treiben kann.
-     *
-     * <p>Package-private und static fuer direkte Unit-Tests.
-     */
+    /** Fixed delay between scheduler ticks, not the minimum interval between emits. */
     static long computeSchedulerDelaySeconds(long pollingIntervalSeconds) {
         return Math.min(pollingIntervalSeconds, KEEP_ALIVE_INTERVAL_SECONDS);
     }

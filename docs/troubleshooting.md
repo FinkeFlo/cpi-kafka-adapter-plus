@@ -405,6 +405,30 @@ and both counters restart afterwards — the line therefore appears once per rec
 failed poll, and seeing it repeat at a steady cadence means the outage is ongoing rather than that
 the adapter is thrashing. The individual poll failures are logged separately with the cause.
 
+### Consumer rejoins about every minute and lag does not fall
+
+Check the group state, member IDs and committed offsets across several cycles. If the group
+repeatedly rebalances and offsets stay put, a Classic join may be timing out before the adapter
+receives an assignment. The usual assignment and revocation lines can be absent.
+
+Older versions could wait 60 seconds after a scheduled poll returned with a join pending, longer
+than the 30-second session timeout. **Workaround:** set **Polling Interval (Seconds)** to 10 or
+less and redeploy. This also processes records more frequently. Updated versions cap the scheduler
+delay at 10 seconds without changing the configured [minimum between processing cycles](features/batch-processing.md#scheduled-default).
+
+Look for these `[CPI-KAFKA-PLUS-DIAG]` events:
+
+- `consumer.rebalance.failing`: the client reported at least three failed rebalance attempts
+  within ten minutes. Logged on a new failure at most once every five minutes per consumer.
+  Compare `failedTotal` and `rebalanceTotal` (successful rebalances) with the broker's group
+  history. A join still pending need not increment the failure counter.
+- `consumer.poll.intervalExceeded`: `elapsedMs` exceeded `maxPollIntervalMs` during processing
+  or between polls. Partitions may move and records may be delivered again. Check slow iFlow
+  calls and worker pauses; lower **Max Poll Records** if processing the poll takes too long.
+- `consumer.stop.pollStillRunning`: the poll was still active after the shutdown wait (normally
+  15 seconds). Check `thread` and `stack` for a blocked call. Closing the client can race with
+  that call; check committed offsets after restart.
+
 ### `poll: FencedInstanceIdException`
 
 Two consumers joined the same consumer group with the same `group.instance.id`, and the broker

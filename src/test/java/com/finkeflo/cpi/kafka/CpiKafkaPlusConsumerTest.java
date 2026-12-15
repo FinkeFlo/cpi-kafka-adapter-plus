@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.SSLHandshakeException;
 
@@ -38,6 +39,9 @@ import org.apache.camel.support.DefaultExchange;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.MockConsumer;
+import org.apache.kafka.common.Metric;
+import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.SslAuthenticationException;
@@ -302,11 +306,8 @@ public class CpiKafkaPlusConsumerTest {
                         public void process(org.apache.camel.Exchange exchange) {}
                     });
 
-            // Scheduler-Takt = min(pollingIntervalSeconds, 60). Bei einem 15-Minuten-Intervall
-            // tickt der Scheduler alle 60s (Keep-Alive-Poll); pollingIntervalSeconds bleibt
-            // das Emit-Intervall.
-            Assert.assertEquals("scheduler delay should be capped at the 60s keep-alive tick",
-                    60000, consumer.getDelay());
+            Assert.assertEquals("keep-alive delay", 10000, consumer.getDelay());
+            Assert.assertEquals("emit interval", 900, endpoint.getPollingIntervalSeconds());
             ctx.stop();
         }
     }
@@ -319,7 +320,7 @@ public class CpiKafkaPlusConsumerTest {
             ctx.start();
             CpiKafkaPlusEndpoint endpoint = (CpiKafkaPlusEndpoint) ctx.getEndpoint(
                     "cpi-kafka-plus:test-topic?bootstrapServers=localhost:9092&groupId=test-group"
-                    + "&pollingIntervalSeconds=30");
+                    + "&pollingIntervalSeconds=8");
 
             CpiKafkaPlusConsumer consumer = (CpiKafkaPlusConsumer) endpoint.createConsumer(
                     new org.apache.camel.Processor() {
@@ -327,11 +328,7 @@ public class CpiKafkaPlusConsumerTest {
                         public void process(org.apache.camel.Exchange exchange) {}
                     });
 
-            // Scheduler-Takt = min(pollingIntervalSeconds, 60). 30 <= 60, daher wird das
-            // konfigurierte Intervall unveraendert uebernommen — keine Deckelung.
-            Assert.assertEquals(
-                    "intervals at or below the 60s keep-alive tick are used unchanged (no cap)",
-                    30000, consumer.getDelay());
+            Assert.assertEquals("shorter intervals are unchanged", 8000, consumer.getDelay());
             ctx.stop();
         }
     }
@@ -358,9 +355,7 @@ public class CpiKafkaPlusConsumerTest {
 
             Assert.assertEquals("initialDelay must be 5000ms regardless of pollingIntervalSeconds",
                     5000, consumer.getInitialDelay());
-            // Scheduler-Takt ist auf den 60s-Keep-Alive-Takt gedeckelt: min(600, 60) = 60s.
-            Assert.assertEquals("delay must be capped at the 60s keep-alive tick",
-                    60000, consumer.getDelay());
+            Assert.assertEquals("keep-alive delay", 10000, consumer.getDelay());
             ctx.stop();
         }
     }
@@ -472,13 +467,85 @@ public class CpiKafkaPlusConsumerTest {
 
     @Test
     public void computeSchedulerDelaySeconds_atBoundary_returnsInterval() {
-        Assert.assertEquals(60L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(60));
+        Assert.assertEquals(10L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(10));
     }
 
     @Test
     public void computeSchedulerDelaySeconds_longInterval_clampsToKeepAlive() {
-        Assert.assertEquals(60L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(61));
-        Assert.assertEquals(60L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(7200));
+        Assert.assertEquals(10L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(11));
+        Assert.assertEquals(10L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(60));
+        Assert.assertEquals(10L, CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(7200));
+    }
+
+    @Test
+    public void warnOnlyForNewRebalanceFailuresInTheWindowAndThrottleFurtherWarnings() throws Exception {
+        RebalanceHealthMonitor monitor = new RebalanceHealthMonitor();
+        CpiKafkaPlusEndpoint endpoint = new CpiKafkaPlusEndpoint();
+        AtomicLong failures = new AtomicLong();
+        MetricName name = new MetricName("failed-rebalance-total", "consumer-coordinator-metrics", "", Map.of());
+        MockConsumer<byte[], byte[]> client = new MockConsumer<>("earliest") {
+            @Override
+            public Map<MetricName, Metric> metrics() {
+                return Map.of(name, new Metric() {
+                    @Override public MetricName metricName() { return name; }
+                    @Override public Object metricValue() { return failures.doubleValue(); }
+                });
+            }
+        };
+        monitor.bind(client, "worker-1");
+        String event = "consumer.rebalance.failing";
+        String quiet = LogCapture.thisThread(() -> {
+            failures.set(1);
+            monitor.sample(client, endpoint, 0);
+            failures.set(3);
+            monitor.sample(client, endpoint, 600_001); // first failure aged out
+            monitor.sample(client, endpoint, 600_002);
+        });
+        Assert.assertFalse(quiet, quiet.contains(event));
+        failures.incrementAndGet();
+        String first = LogCapture.thisThread(() -> monitor.sample(client, endpoint, 600_003));
+        Assert.assertTrue(first, first.contains(event) && first.contains("instanceId=worker-1"));
+        failures.addAndGet(3);
+        String throttled = LogCapture.thisThread(() -> {
+            monitor.sample(client, endpoint, 900_002);
+            monitor.sample(client, endpoint, 900_003); // no new failures
+        });
+        Assert.assertFalse(throttled, throttled.contains(event));
+        failures.incrementAndGet();
+        Assert.assertTrue(LogCapture.thisThread(() -> monitor.sample(client, endpoint, 900_004)).contains(event));
+        MockConsumer<byte[], byte[]> withoutMetrics = new MockConsumer<>("earliest");
+        monitor.bind(withoutMetrics, null);
+        failures.addAndGet(3);
+        Assert.assertFalse(LogCapture.thisThread(() -> monitor.sample(withoutMetrics, endpoint, 1_300_000))
+                .contains(event));
+    }
+
+    @Test
+    public void diagnoseExcessiveGapBetweenPollsAndAnUnfinishedPollAtStop() throws Exception {
+        try (DefaultCamelContext ctx = new DefaultCamelContext()) {
+            ctx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());
+            ctx.start();
+            CpiKafkaPlusEndpoint endpoint = (CpiKafkaPlusEndpoint) ctx.getEndpoint(
+                    "cpi-kafka-plus:orders?bootstrapServers=localhost:9092&groupId=g&pollingIntervalSeconds=60");
+            CpiKafkaPlusConsumer consumer = new CpiKafkaPlusConsumer(endpoint, exchange -> {}) {
+                @Override public boolean isPolling() { return true; }
+            };
+            String normal = LogCapture.thisThread(() -> {
+                consumer.pollStarted(1);
+                consumer.pollStarted(660_001);
+            });
+            Assert.assertFalse(normal, normal.contains("consumer.poll.intervalExceeded"));
+            String exceeded = LogCapture.thisThread(() -> consumer.pollStarted(1_320_002));
+            Assert.assertTrue(exceeded, exceeded.contains("consumer.poll.intervalExceeded topic=orders groupId=g")
+                    && exceeded.contains("elapsedMs=660001 maxPollIntervalMs=660000"));
+            java.lang.reflect.Field pollThread = CpiKafkaPlusConsumer.class.getDeclaredField("pollThread");
+            pollThread.setAccessible(true);
+            pollThread.set(consumer, Thread.currentThread());
+            String stop = LogCapture.thisThread(() -> consumer.waitForPollingToStop(0));
+            Assert.assertTrue(stop, stop.contains("consumer.stop.pollStillRunning topic=orders groupId=g")
+                    && stop.contains("thread=" + Thread.currentThread().getName())
+                    && stop.contains("CpiKafkaPlusConsumer.waitForPollingToStop"));
+        }
     }
 
     @Test
