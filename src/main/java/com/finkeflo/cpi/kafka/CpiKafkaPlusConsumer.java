@@ -555,15 +555,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
     private void logInitFailure(String component, Throwable e) {
         consecutiveInitFailures++;
-        long now = System.currentTimeMillis();
-        initFailureLogSuppressed = consecutiveInitFailures > 1
-                && now - lastInitFailureLogMs < initFailureLogIntervalMs(
-                        endpoint.getPollingIntervalSeconds(), endpoint.isStreamingMode());
         if (initFailureLogSuppressed) {
             reportConnectionError(KafkaErrorHelper.wrapIfError(e));
             return;
         }
-        lastInitFailureLogMs = now;
+        lastInitFailureLogMs = System.currentTimeMillis();
         // The full cause chain and stack frames go into the message text, because the CPI tenant
         // trace appender discards the Throwable argument and keeps only the rendered message.
         AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.init.failed")
@@ -595,7 +591,10 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             return 0;
         }
 
-        initFailureLogSuppressed = false;
+        // Decided once per tick, so the lines of one init attempt appear or stay away together.
+        initFailureLogSuppressed = consecutiveInitFailures > 0
+                && System.currentTimeMillis() - lastInitFailureLogMs < initFailureLogIntervalMs(
+                        endpoint.getPollingIntervalSeconds(), endpoint.isStreamingMode());
         ensureInitialized();
         if (kafkaConsumer == null) {
             if (!initFailureLogSuppressed) {
@@ -1548,8 +1547,10 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         } else {
             maxPollBranch = "POLLING_PLUS_10MIN_BUFFER";
         }
-        LOG.error("[CPI-KAFKA-PLUS-DIAG] max.poll.interval.ms={} ms (branch={}, pollingIntervalSeconds={}s)",
-                maxPollIntervalMs, maxPollBranch, endpoint.getPollingIntervalSeconds());
+        if (!initFailureLogSuppressed) {
+            LOG.error("[CPI-KAFKA-PLUS-DIAG] max.poll.interval.ms={} ms (branch={}, pollingIntervalSeconds={}s)",
+                    maxPollIntervalMs, maxPollBranch, endpoint.getPollingIntervalSeconds());
+        }
         props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, maxPollIntervalMs);
 
         // Group-membership hardening — prevents rebalance storms when the bundle
@@ -1596,9 +1597,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         if (memberSuffix != null) {
             String groupInstanceId = endpoint.getGroupId() + "-" + memberSuffix;
             props.put(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, groupInstanceId);
-            LOG.error("[CPI-KAFKA-PLUS-DIAG] group.instance.id={} (static membership enabled)",
-                    groupInstanceId);
-        } else {
+            if (!initFailureLogSuppressed) {
+                LOG.error("[CPI-KAFKA-PLUS-DIAG] group.instance.id={} (static membership enabled)",
+                        groupInstanceId);
+            }
+        } else if (!initFailureLogSuppressed) {
             LOG.error("[CPI-KAFKA-PLUS-DIAG] group.instance.id NOT set "
                     + "(neither CF_INSTANCE_INDEX nor HOSTNAME available) -- using dynamic membership");
         }

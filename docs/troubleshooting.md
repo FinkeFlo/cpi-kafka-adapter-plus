@@ -431,11 +431,14 @@ Look for these `[CPI-KAFKA-PLUS-DIAG]` events:
   call that takes longer also reports it. Check `thread` and `stack` for the blocked call. Closing
   the client can race with that call; check committed offsets after restart.
 
-The cap covers the wait between scheduler ticks only. While the integration flow processes the
-records of a poll, the adapter does not poll, in either consumption mode. If another member joins
-during that time and processing takes longer than the 30-second session timeout, the same loop
-can occur. `consumer.rebalance.failing` reports it; lower **Max Poll Records** or shorten the
-integration flow call so that a poll is processed within 30 seconds.
+The cap covers the wait between scheduler ticks only. Long processing as such is not affected by
+the 30-second session timeout: a member of a stable group keeps sending heartbeats in the
+background, and only `max.poll.interval.ms` limits the time between two polls. One narrow case
+remains, in either consumption mode: a poll that has just sent this member's own join request can
+still return records. Until they are processed and the adapter polls again, the join stays
+pending as described above. If member IDs keep changing while integration flow calls are slow,
+lower **Max Poll Records** or shorten the call. `consumer.rebalance.failing` may appear, but a
+join still pending need not increment the failure counter.
 
 ### `poll: FencedInstanceIdException`
 
