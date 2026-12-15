@@ -419,15 +419,23 @@ delay at 10 seconds without changing the configured [minimum between processing 
 Look for these `[CPI-KAFKA-PLUS-DIAG]` events:
 
 - `consumer.rebalance.failing`: the client reported at least three failed rebalance attempts
-  within ten minutes. Logged on a new failure at most once every five minutes per consumer.
+  within ten minutes and completed no rebalance in between. Logged on a new failure at most once
+  every five minutes per consumer.
   Compare `failedTotal` and `rebalanceTotal` (successful rebalances) with the broker's group
   history. A join still pending need not increment the failure counter.
 - `consumer.poll.intervalExceeded`: `elapsedMs` exceeded `maxPollIntervalMs` during processing
   or between polls. Partitions may move and records may be delivered again. Check slow iFlow
   calls and worker pauses; lower **Max Poll Records** if processing the poll takes too long.
-- `consumer.stop.pollStillRunning`: the poll was still active after the shutdown wait (normally
-  15 seconds). Check `thread` and `stack` for a blocked call. Closing the client can race with
-  that call; check committed offsets after restart.
+- `consumer.stop.pollStillRunning`: the poll cycle was still active after the shutdown wait
+  (normally 15 seconds). The cycle includes the integration flow call, so an undeploy during a
+  call that takes longer also reports it. Check `thread` and `stack` for the blocked call. Closing
+  the client can race with that call; check committed offsets after restart.
+
+The cap covers the wait between scheduler ticks only. While the integration flow processes the
+records of a poll, the adapter does not poll, in either consumption mode. If another member joins
+during that time and processing takes longer than the 30-second session timeout, the same loop
+can occur. `consumer.rebalance.failing` reports it; lower **Max Poll Records** or shorten the
+integration flow call so that a poll is processed within 30 seconds.
 
 ### `poll: FencedInstanceIdException`
 

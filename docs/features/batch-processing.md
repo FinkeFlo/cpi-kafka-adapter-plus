@@ -93,7 +93,17 @@ The **Consumption Mode** (`consumptionMode`) parameter switches between two sche
 
 **Polling Interval (Seconds)** (`pollingIntervalSeconds`) is a minimum, measured from the end of the previous processing cycle, including any drain polls. The scheduler waits the configured interval or 10 seconds, whichever is shorter, **after** each tick finishes. The first tick at or beyond the minimum starts the next processing cycle.
 
-Earlier ticks poll Kafka for up to one second to complete group joins. They pause assigned partitions and rewind any records fetched from newly assigned partitions rather than delivering them to the iFlow. For example, with an 11-second interval the tick at 10 seconds only keeps the group alive. The next processing cycle normally starts after about 20–21 seconds, not 11. Allow for this when sizing **Max Poll Records** for the incoming rate.
+Earlier ticks poll Kafka for up to one second to complete group joins. They pause assigned partitions and rewind any records fetched from newly assigned partitions rather than delivering them to the iFlow. A keep-alive tick takes about one second, so above 10 seconds the scheduler ticks about every 11 seconds and a processing cycle starts up to about 11 seconds later than configured. For example, with an 11-second interval the tick at 10 seconds only keeps the group alive, and the next processing cycle normally starts after about 21 seconds, not 11.
+
+| Configured interval | Typical time between processing cycles |
+|---|---|
+| 1–10 s | as configured |
+| 11–19 s | about 21 s |
+| 30 s | about 32 s |
+| 60 s | about 65 s |
+| 900 s | about 901 s |
+
+The effect matters most for 11 to 19 seconds, where throughput can almost halve. Allow for this when sizing **Max Poll Records** for the incoming rate, or set the interval to 10 seconds or less.
 
 ### STREAMING
 

@@ -521,6 +521,49 @@ public class CpiKafkaPlusConsumerTest {
     }
 
     @Test
+    public void failedRebalancesAroundACompletedOneAreNotReported() throws Exception {
+        RebalanceHealthMonitor monitor = new RebalanceHealthMonitor();
+        CpiKafkaPlusEndpoint endpoint = new CpiKafkaPlusEndpoint();
+        AtomicLong failures = new AtomicLong();
+        AtomicLong completed = new AtomicLong();
+        Map<MetricName, Metric> metrics = new java.util.HashMap<>();
+        Map.of("failed-rebalance-total", failures, "rebalance-total", completed).forEach((metric, value) -> {
+            MetricName name = new MetricName(metric, "consumer-coordinator-metrics", "", Map.of());
+            metrics.put(name, new Metric() {
+                @Override public MetricName metricName() { return name; }
+                @Override public Object metricValue() { return value.doubleValue(); }
+            });
+        });
+        MockConsumer<byte[], byte[]> client = new MockConsumer<>("earliest") {
+            @Override
+            public Map<MetricName, Metric> metrics() {
+                return metrics;
+            }
+        };
+        monitor.bind(client, "worker-1");
+        String event = "consumer.rebalance.failing";
+        String rollingRestart = LogCapture.thisThread(() -> {
+            failures.set(2);
+            monitor.sample(client, endpoint, 1);
+            completed.set(1);
+            monitor.sample(client, endpoint, 2);
+            failures.set(4);
+            monitor.sample(client, endpoint, 3);
+        });
+        Assert.assertFalse(rollingRestart, rollingRestart.contains(event));
+        failures.set(5);
+        String stalled = LogCapture.thisThread(() -> monitor.sample(client, endpoint, 4));
+        Assert.assertTrue(stalled, stalled.contains(event) && stalled.contains("rebalanceTotal=1"));
+    }
+
+    @Test
+    public void initFailuresKeepTheirLogCadenceDespiteTheShorterSchedulerDelay() {
+        Assert.assertEquals(5_000L, CpiKafkaPlusConsumer.initFailureLogIntervalMs(5, false));
+        Assert.assertEquals(60_000L, CpiKafkaPlusConsumer.initFailureLogIntervalMs(900, false));
+        Assert.assertEquals(0L, CpiKafkaPlusConsumer.initFailureLogIntervalMs(900, true));
+    }
+
+    @Test
     public void diagnoseExcessiveGapBetweenPollsAndAnUnfinishedPollAtStop() throws Exception {
         try (DefaultCamelContext ctx = new DefaultCamelContext()) {
             ctx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());

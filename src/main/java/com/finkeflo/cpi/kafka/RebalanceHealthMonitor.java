@@ -38,6 +38,7 @@ final class RebalanceHealthMonitor {
     private final Deque<Long> failures = new ArrayDeque<>(THRESHOLD);
     private long nextLogMs;
     private long previousTotal;
+    private long previousCompleted;
     private String instanceId;
     private Metric failed;
     private Metric completed;
@@ -46,6 +47,7 @@ final class RebalanceHealthMonitor {
     void bind(Consumer<?, ?> consumer, String instanceId) {
         this.instanceId = instanceId;
         previousTotal = 0;
+        previousCompleted = 0;
         failed = null;
         completed = null;
         try {
@@ -70,6 +72,16 @@ final class RebalanceHealthMonitor {
             long total = ((Number) failed.metricValue()).longValue();
             long delta = total - previousTotal;
             previousTotal = total;
+            if (completed != null) {
+                long done = ((Number) completed.metricValue()).longValue();
+                boolean succeeded = done > previousCompleted;
+                previousCompleted = done;
+                if (succeeded) {
+                    // Failed attempts around a rebalance that completed are normal, e.g. in a rolling restart.
+                    failures.clear();
+                    return;
+                }
+            }
             if (delta <= 0) {
                 return;
             }

@@ -71,8 +71,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private static final long FENCED_COOLDOWN_MAX_MS = 120_000L;
     /** Randomised +/- spread added to the cooldown so multiple fenced consumers on the same node don't retry in lockstep. */
     private static final long FENCED_COOLDOWN_JITTER_MS = 10_000L;
-    // A pending Classic join needs another poll well within the 30 s session (#325).
-    private static final long KEEP_ALIVE_INTERVAL_SECONDS = 10L;
+    static final int SESSION_TIMEOUT_MS = 30_000;
+    // A pending Classic join needs another poll well within the session timeout (#325).
+    private static final long KEEP_ALIVE_INTERVAL_SECONDS = SESSION_TIMEOUT_MS / 3 / 1000L;
+    /** Longest scheduler delay before #325; init failures keep being logged at that cadence. */
+    private static final long INIT_FAILURE_LOG_INTERVAL_MAX_SECONDS = 60L;
     /** Poll-Timeout des Keep-Alive-Polls — kurz, treibt nur den Coordinator-Roundtrip. */
     private static final long KEEP_ALIVE_POLL_TIMEOUT_MS = 1000L;
     /** Minimum gap between two WARN lines for a keep-alive poll that keeps failing during an auto-pause. */
@@ -110,6 +113,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private volatile DlqProducerHelper dlqHelper;
     private volatile boolean shutdownRequested = false;
     private int consecutiveInitFailures = 0;
+    private long lastInitFailureLogMs = 0L;
+    private boolean initFailureLogSuppressed;
     /** Zeitpunkt des letzten Emit-Zyklus (ms). 0 = noch nie emittiert. */
     private long lastEmitTimeMs = 0L;
     /**
@@ -550,6 +555,15 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
     private void logInitFailure(String component, Throwable e) {
         consecutiveInitFailures++;
+        long now = System.currentTimeMillis();
+        initFailureLogSuppressed = consecutiveInitFailures > 1
+                && now - lastInitFailureLogMs < initFailureLogIntervalMs(
+                        endpoint.getPollingIntervalSeconds(), endpoint.isStreamingMode());
+        if (initFailureLogSuppressed) {
+            reportConnectionError(KafkaErrorHelper.wrapIfError(e));
+            return;
+        }
+        lastInitFailureLogMs = now;
         // The full cause chain and stack frames go into the message text, because the CPI tenant
         // trace appender discards the Throwable argument and keeps only the rendered message.
         AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.init.failed")
@@ -581,9 +595,12 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             return 0;
         }
 
+        initFailureLogSuppressed = false;
         ensureInitialized();
         if (kafkaConsumer == null) {
-            LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: kafkaConsumer is null (init failed), skipping poll");
+            if (!initFailureLogSuppressed) {
+                LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: kafkaConsumer is null (init failed), skipping poll");
+            }
             return 0;
         }
         long now = System.currentTimeMillis();
@@ -1468,6 +1485,14 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         return maxPollIntervalMs() / 2L;
     }
 
+    /**
+     * Minimum gap between two init-failure log entries. The keep-alive cap of #325 makes a
+     * long-interval channel tick more often; a failing init must not log more often for it.
+     */
+    static long initFailureLogIntervalMs(long pollingIntervalSeconds, boolean streaming) {
+        return streaming ? 0L : Math.min(pollingIntervalSeconds, INIT_FAILURE_LOG_INTERVAL_MAX_SECONDS) * 1000L;
+    }
+
     /** Fixed delay between scheduler ticks, not the minimum interval between emits. */
     static long computeSchedulerDelaySeconds(long pollingIntervalSeconds) {
         return Math.min(pollingIntervalSeconds, KEEP_ALIVE_INTERVAL_SECONDS);
@@ -1553,8 +1578,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         // client gets at least three heartbeat attempts before being evicted.
         props.put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG,
                 "org.apache.kafka.clients.consumer.CooperativeStickyAssignor");
-        props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 30000);    // 30 s
-        props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 10000); // 10 s (≤ session/3)
+        props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, SESSION_TIMEOUT_MS);       // 30 s
+        props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, SESSION_TIMEOUT_MS / 3); // 10 s (≤ session/3)
 
         // Static Membership (KIP-345) -- a stable group.instance.id makes the
         // broker recognize a returning pod within session.timeout.ms WITHOUT
