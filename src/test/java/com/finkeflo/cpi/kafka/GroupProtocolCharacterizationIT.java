@@ -302,9 +302,17 @@ public class GroupProtocolCharacterizationIT {
         KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
 
         Member classic = Member.start("classic", consumerProps(bootstrap, group, CLASSIC, "cstop-s"), topic);
-        classic.awaitAssignment(POLL_BUDGET);
-        classic.close(); // static classic member: close(Duration) sends no LeaveGroup
-        log(test, image, "classic member closed without LeaveGroup; group: " + summary(describe(bootstrap, group)));
+        try {
+            classic.awaitAssignment(POLL_BUDGET);
+        } finally {
+            classic.close(); // static classic member: close(Duration) sends no LeaveGroup
+        }
+        ConsumerGroupDescription stopped = describe(bootstrap, group);
+        log(test, image, "classic member closed without LeaveGroup; group: " + summary(stopped));
+        // Precondition of the scenario: the stopped classic incarnation is still registered.
+        Assert.assertEquals(GroupType.CLASSIC, stopped.type());
+        Assert.assertEquals(1, stopped.members().size());
+        Assert.assertEquals("cstop-s", stopped.members().iterator().next().groupInstanceId().orElse(null));
 
         Attempts attempts = joinWithRetries(() -> Member.start("consumer",
                 consumerProps(bootstrap, group, CONSUMER, "cstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L,
@@ -374,6 +382,9 @@ public class GroupProtocolCharacterizationIT {
                 // first learns about it:
                 Assert.assertTrue("group was converted to CONSUMER first: " + timeline,
                         timeline.stream().anyMatch(line -> line.contains(" Consumer/")));
+                Assert.assertTrue("both incarnations owned both partitions at the same time: " + timeline,
+                        timeline.stream().anyMatch(line -> line.contains(
+                                "| classic assigned=2 error=- | consumer assigned=2 error=-")));
                 if (classicAutoCommit) {
                     // its auto-commit (5 s) gets UNKNOWN_MEMBER_ID, it rejoins with the same static
                     // id, replaces the consumer member, the group goes back to CLASSIC, and the
@@ -406,9 +417,19 @@ public class GroupProtocolCharacterizationIT {
         KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
 
         Member consumer = Member.start("consumer", consumerProps(bootstrap, group, CONSUMER, "kstop-s"), topic);
-        consumer.awaitAssignment(POLL_BUDGET);
-        consumer.close(); // static consumer member: close(Duration) sends a temporary leave (epoch -2)
-        log(test, image, "consumer member closed; group: " + summary(describe(bootstrap, group)));
+        try {
+            consumer.awaitAssignment(POLL_BUDGET);
+        } finally {
+            consumer.close(); // static consumer member: close(Duration) sends a temporary leave (epoch -2)
+        }
+        ConsumerGroupDescription stopped = describe(bootstrap, group);
+        log(test, image, "consumer member closed; group: " + summary(stopped));
+        // Precondition of the scenario: the stopped consumer incarnation is still registered (epoch -2).
+        Assert.assertEquals(GroupType.CONSUMER, stopped.type());
+        Assert.assertEquals(1, stopped.members().size());
+        MemberDescription placeholder = stopped.members().iterator().next();
+        Assert.assertEquals("kstop-s", placeholder.groupInstanceId().orElse(null));
+        Assert.assertEquals(Integer.valueOf(-2), placeholder.memberEpoch().orElse(null));
 
         Attempts attempts = joinWithRetries(() -> Member.start("classic",
                 consumerProps(bootstrap, group, CLASSIC, "kstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L,
@@ -454,12 +475,16 @@ public class GroupProtocolCharacterizationIT {
         try (Member classic = Member.start("classic", consumerProps(bootstrap, group, CLASSIC, "rb-a"), topic)) {
             classic.awaitAssignment(POLL_BUDGET);
             Member consumer = Member.start("consumer", consumerProps(bootstrap, group, CONSUMER, "rb-b"), topic);
-            await().atMost(POLL_BUDGET).pollInterval(Duration.ofMillis(200))
-                    .until(() -> consumer.error != null || !consumer.assignment.isEmpty());
-            ConsumerGroupDescription converted = describe(bootstrap, group);
-            log(test, image, "while both run: " + summary(converted));
-            report(test, image, "consumer member (before leaving)", consumer);
-            consumer.close();
+            ConsumerGroupDescription converted;
+            try {
+                await().atMost(POLL_BUDGET).pollInterval(Duration.ofMillis(200))
+                        .until(() -> consumer.error != null || !consumer.assignment.isEmpty());
+                converted = describe(bootstrap, group);
+                log(test, image, "while both run: " + summary(converted));
+                report(test, image, "consumer member (before leaving)", consumer);
+            } finally {
+                consumer.close();
+            }
             long leftAt = System.currentTimeMillis();
 
             await().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofMillis(500)).until(() ->
