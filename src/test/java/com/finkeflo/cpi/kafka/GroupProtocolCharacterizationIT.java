@@ -53,6 +53,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.GroupType;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
 import org.apache.kafka.common.errors.InconsistentGroupProtocolException;
 import org.apache.kafka.common.errors.UnreleasedInstanceIdException;
@@ -306,9 +307,11 @@ public class GroupProtocolCharacterizationIT {
         log(test, image, "classic member closed without LeaveGroup; group: " + summary(describe(bootstrap, group)));
 
         Attempts attempts = joinWithRetries(() -> Member.start("consumer",
-                consumerProps(bootstrap, group, CONSUMER, "cstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L);
+                consumerProps(bootstrap, group, CONSUMER, "cstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L,
+                CLASSIC_SESSION_TIMEOUT_MS + 5_000L);
+        ConsumerGroupDescription held = describe(bootstrap, group);
+        log(test, image, "group while the consumer incarnation still runs: " + summary(held));
         attempts.report(test, image, "consumer member, same group.instance.id after classic stop");
-        log(test, image, "group: " + summary(describe(bootstrap, group)));
 
         // OBSERVED: no cooldown and no refusal. The first consumer incarnation takes over the static
         // registration of the stopped classic member at once (the group is converted to CONSUMER).
@@ -316,50 +319,79 @@ public class GroupProtocolCharacterizationIT {
         Assert.assertEquals("joined on the first attempt: " + attempts, 1, attempts.lines.size());
         Assert.assertTrue("joined without waiting for the classic session: " + attempts,
                 attempts.succeededAtMs < 5_000L);
+        // ... and keeps the partitions after the stopped classic member's session (30 s) has expired
+        Assert.assertNull("no late failure: " + chain(attempts.heldError), attempts.heldError);
+        Assert.assertEquals(2, attempts.heldAssignment.size());
+        Assert.assertEquals(GroupType.CONSUMER, held.type());
+        Assert.assertEquals(1, held.members().size());
     }
 
     @Test
     public void sameStaticIdClassicRunningThenConsumer() throws Exception {
         sameStaticIdClassicRunningThenConsumer("sameStaticIdClassicRunningThenConsumer",
-                KafkaTestInfrastructure.APACHE_KAFKA_4_4, broker44Default());
+                KafkaTestInfrastructure.APACHE_KAFKA_4_4, broker44Default(), false);
+    }
+
+    /** Same with auto-commit on the classic member (adapter commitStrategy=AUTO). */
+    @Test
+    public void sameStaticIdClassicRunningThenConsumer_autoCommit() throws Exception {
+        sameStaticIdClassicRunningThenConsumer("sameStaticIdClassicRunningThenConsumer_autoCommit",
+                KafkaTestInfrastructure.APACHE_KAFKA_4_4, broker44Default(), true);
     }
 
     @Test
     public void sameStaticIdClassicRunningThenConsumer_4_0() throws Exception {
         sameStaticIdClassicRunningThenConsumer("sameStaticIdClassicRunningThenConsumer_4_0",
-                KafkaTestInfrastructure.APACHE_KAFKA_4_0, broker40Default());
+                KafkaTestInfrastructure.APACHE_KAFKA_4_0, broker40Default(), false);
     }
 
-    private void sameStaticIdClassicRunningThenConsumer(String test, String image, String bootstrap) throws Exception {
+    private void sameStaticIdClassicRunningThenConsumer(String test, String image, String bootstrap,
+            boolean classicAutoCommit) throws Exception {
         String topic = topic("crun");
         String group = group("crun");
         KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
 
-        try (Member classic = Member.start("classic", consumerProps(bootstrap, group, CLASSIC, "crun-s"), topic)) {
+        Properties classicProps = consumerProps(bootstrap, group, CLASSIC, "crun-s");
+        classicProps.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, String.valueOf(classicAutoCommit));
+        try (Member classic = Member.start("classic", classicProps, topic)) {
             classic.awaitAssignment(POLL_BUDGET);
             try (Member consumer = Member.start("consumer", consumerProps(bootstrap, group, CONSUMER, "crun-s"), topic)) {
                 // Both incarnations keep polling; record every change of group type, membership and
                 // client-side state, so a ping-pong between the two shows up as such.
-                List<String> timeline = observe(bootstrap, group, POLL_BUDGET, () -> consumer.error != null,
-                        classic, consumer);
+                List<String> timeline = observe(bootstrap, group, POLL_BUDGET,
+                        () -> consumer.error != null || classic.error != null, classic, consumer);
+                // keep the survivor polling a little longer: it must not fail late
+                Thread.sleep(5_000L);
                 log(test, image, "timeline " + timeline);
                 report(test, image, "consumer member, same id while classic runs", consumer);
                 report(test, image, "classic member (still running)", classic);
                 ConsumerGroupDescription end = describe(bootstrap, group);
                 log(test, image, "group: " + summary(end));
 
-                // OBSERVED: ping-pong. The consumer member takes over the static id at once (group
-                // converted to CONSUMER) while the running classic member still believes it owns
-                // its partitions; at its next offset commit / heartbeat the classic member gets
-                // UNKNOWN_MEMBER_ID, rejoins with the same static id, replaces the consumer member
-                // and the group is converted back to CLASSIC. The consumer member's next heartbeat
-                // then fails fatally.
+                // OBSERVED: the consumer member takes over the static id at once (group converted to
+                // CONSUMER) while the running classic member still believes it owns its partitions
+                // (both report the same partitions). Who wins depends on how the classic member
+                // first learns about it:
                 Assert.assertTrue("group was converted to CONSUMER first: " + timeline,
                         timeline.stream().anyMatch(line -> line.contains(" Consumer/")));
-                assertFailure(consumer.error, GroupIdNotFoundException.class,
-                        "Group " + group + " is not a consumer group.");
-                Assert.assertNull(chain(classic.error), classic.error);
-                Assert.assertEquals(GroupType.CLASSIC, end.type());
+                if (classicAutoCommit) {
+                    // its auto-commit (5 s) gets UNKNOWN_MEMBER_ID, it rejoins with the same static
+                    // id, replaces the consumer member, the group goes back to CLASSIC, and the
+                    // consumer member's next heartbeat fails fatally (~6 s).
+                    assertFailure(consumer.error, GroupIdNotFoundException.class,
+                            "Group " + group + " is not a consumer group.");
+                    Assert.assertNull(chain(classic.error), classic.error);
+                    Assert.assertEquals(GroupType.CLASSIC, end.type());
+                } else {
+                    // adapter default (no auto-commit): its next heartbeat (10 s) is answered with
+                    // FENCED_INSTANCE_ID, fatal for the classic member; the consumer member stays.
+                    assertFailure(classic.error, FencedInstanceIdException.class,
+                            "The broker rejected this static consumer since another consumer with the same "
+                            + "group.instance.id has registered with a different member.id.");
+                    Assert.assertNull(chain(consumer.error), consumer.error);
+                    Assert.assertEquals(2, consumer.assignment.size());
+                    Assert.assertEquals(GroupType.CONSUMER, end.type());
+                }
             }
         }
     }
@@ -379,9 +411,11 @@ public class GroupProtocolCharacterizationIT {
         log(test, image, "consumer member closed; group: " + summary(describe(bootstrap, group)));
 
         Attempts attempts = joinWithRetries(() -> Member.start("classic",
-                consumerProps(bootstrap, group, CLASSIC, "kstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L);
+                consumerProps(bootstrap, group, CLASSIC, "kstop-s"), topic), CLASSIC_SESSION_TIMEOUT_MS + 25_000L,
+                15_000L);
+        ConsumerGroupDescription held = describe(bootstrap, group);
+        log(test, image, "group while the classic incarnation still runs: " + summary(held));
         attempts.report(test, image, "classic member, same group.instance.id after consumer stop");
-        log(test, image, "group: " + summary(describe(bootstrap, group)));
 
         // OBSERVED: no cooldown and no refusal; the classic incarnation replaces the temporarily
         // left (epoch -2) consumer member at once and the group is converted back to CLASSIC.
@@ -389,7 +423,11 @@ public class GroupProtocolCharacterizationIT {
         Assert.assertEquals("joined on the first attempt: " + attempts, 1, attempts.lines.size());
         Assert.assertTrue("joined without waiting for the consumer session: " + attempts,
                 attempts.succeededAtMs < 5_000L);
-        Assert.assertEquals(GroupType.CLASSIC, describe(bootstrap, group).type());
+        // ... and keeps the partitions after the consumer-group session (10 s) has expired
+        Assert.assertNull("no late failure: " + chain(attempts.heldError), attempts.heldError);
+        Assert.assertEquals(2, attempts.heldAssignment.size());
+        Assert.assertEquals(GroupType.CLASSIC, held.type());
+        Assert.assertEquals(1, held.members().size());
     }
 
     // ------------------------------------------------------------------------------------------
@@ -692,6 +730,8 @@ public class GroupProtocolCharacterizationIT {
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, protocol);
+        // adapter default commitStrategy=BATCH_COMPLETE -> no auto-commit
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         if (CLASSIC.equals(protocol)) {
             // like CpiKafkaPlusConsumer.buildConsumerProperties
             props.put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG,
@@ -837,7 +877,8 @@ public class GroupProtocolCharacterizationIT {
      * Starts fresh members one after another until one gets a partition or the budget is spent,
      * so a refusal can be told apart from a cooldown (the first attempt fails, a later one joins).
      */
-    private static Attempts joinWithRetries(Supplier<Member> factory, long budgetMs) throws InterruptedException {
+    private static Attempts joinWithRetries(Supplier<Member> factory, long budgetMs, long holdMs)
+            throws InterruptedException {
         Attempts attempts = new Attempts();
         long start = System.currentTimeMillis();
         while (System.currentTimeMillis() - start < budgetMs) {
@@ -849,6 +890,12 @@ public class GroupProtocolCharacterizationIT {
                     attempts.succeededAtMs = System.currentTimeMillis() - start;
                     attempts.lines.add("+" + attemptStart + " ms: joined, assignment=" + member.assignment);
                     attempts.successful = member;
+                    // Keep it polling past the old incarnation's session timeout: a takeover that is
+                    // undone when the old registration expires would only show up here.
+                    member.awaitError(Duration.ofMillis(holdMs));
+                    attempts.heldMs = holdMs;
+                    attempts.heldError = member.error;
+                    attempts.heldAssignment = member.assignment;
                     return attempts;
                 }
                 attempts.lines.add("+" + attemptStart + " ms: " + (member.error == null
@@ -871,9 +918,13 @@ public class GroupProtocolCharacterizationIT {
         long succeededAtMs = -1;
         Throwable firstError;
         Member successful;
+        long heldMs;
+        Throwable heldError;
+        Set<TopicPartition> heldAssignment = Collections.emptySet();
 
         void report(String test, String image, String label) {
-            log(test, image, label + " | succeededAt=" + succeededAtMs + " ms | attempts=" + lines);
+            log(test, image, label + " | succeededAt=" + succeededAtMs + " ms | attempts=" + lines
+                    + " | after holding " + heldMs + " ms: error=" + chain(heldError) + " assignment=" + heldAssignment);
             if (successful != null) {
                 successful.close();
             }
