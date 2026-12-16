@@ -49,6 +49,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.kafka.ConfluentKafkaContainer;
+import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 /**
@@ -58,6 +59,27 @@ import org.testcontainers.utility.DockerImageName;
 public final class KafkaTestInfrastructure {
 
     private static final String CONFLUENT_VERSION = "7.9.5";
+
+    /** Apache Kafka 4.0 (first release with the KIP-848 consumer group protocol GA). */
+    static final String APACHE_KAFKA_4_0 = "apache/kafka:4.0.0";
+    /** Apache Kafka 4.4 (same line as the kafka-clients version the adapter embeds). */
+    static final String APACHE_KAFKA_4_4 = "apache/kafka:4.4.0";
+
+    /**
+     * Broker-side timeouts for consumer-protocol (KIP-848) groups, shortened so tests that wait for
+     * a session to expire finish in seconds. They do not affect classic-protocol members, whose
+     * session timeout is set by the client.
+     */
+    static final Map<String, String> FAST_GROUP_TIMEOUTS;
+
+    static {
+        Map<String, String> fast = new HashMap<>();
+        fast.put("KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS", "10000");
+        fast.put("KAFKA_GROUP_CONSUMER_MIN_SESSION_TIMEOUT_MS", "6000");
+        fast.put("KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS", "2000");
+        fast.put("KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS", "1000");
+        FAST_GROUP_TIMEOUTS = Collections.unmodifiableMap(fast);
+    }
     public static final String SASL_USERNAME = "testuser";
     public static final String SASL_PASSWORD = "test-secret";
     public static final String SASL_CREDENTIAL_ALIAS = "sasl-test-credential";
@@ -147,6 +169,25 @@ public final class KafkaTestInfrastructure {
         schemaRegistryContainer.start();
     }
 
+    /**
+     * Starts a dedicated single-node KRaft broker from an {@code apache/kafka} image. Every call
+     * creates a new container (never the shared one); the caller must stop it.
+     *
+     * @param image     e.g. {@link #APACHE_KAFKA_4_4}
+     * @param brokerEnv extra {@code KAFKA_*} environment variables, turned into broker properties
+     *                  by the image
+     */
+    @SuppressWarnings("resource")
+    static KafkaContainer startKraftBroker(String image, Map<String, String> brokerEnv) {
+        KafkaContainer container = new KafkaContainer(DockerImageName.parse(image))
+                .withEnv("KAFKA_HEAP_OPTS", "-Xms256m -Xmx512m");
+        for (Map.Entry<String, String> entry : brokerEnv.entrySet()) {
+            container.withEnv(entry.getKey(), entry.getValue());
+        }
+        container.start();
+        return container;
+    }
+
     public static String getBootstrapServers() {
         return kafkaContainer.getBootstrapServers();
     }
@@ -167,8 +208,16 @@ public final class KafkaTestInfrastructure {
      * Create a topic with the given number of partitions.
      */
     public static void createTopic(String topic, int partitions) throws ExecutionException, InterruptedException {
+        createTopic(getBootstrapServers(), topic, partitions);
+    }
+
+    /**
+     * Create a topic with the given number of partitions on the broker at {@code bootstrap}.
+     */
+    static void createTopic(String bootstrap, String topic, int partitions)
+            throws ExecutionException, InterruptedException {
         Properties props = new Properties();
-        props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, getBootstrapServers());
+        props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         props.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 30000);
         props.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 60000);
         try (AdminClient admin = AdminClient.create(props)) {
@@ -230,12 +279,24 @@ public final class KafkaTestInfrastructure {
     }
 
     /**
+     * Produce string messages to the given topic on the broker at {@code bootstrap}.
+     */
+    static void produceStringMessages(String bootstrap, String topic, List<String> keys, List<String> values) {
+        produceStringMessages(bootstrap, topic, keys, values, Collections.<List<Header>>emptyList());
+    }
+
+    /**
      * Produce string messages with optional headers.
      */
     public static void produceStringMessages(String topic, List<String> keys, List<String> values,
                                               List<List<Header>> headersList) {
+        produceStringMessages(getBootstrapServers(), topic, keys, values, headersList);
+    }
+
+    private static void produceStringMessages(String bootstrap, String topic, List<String> keys,
+                                              List<String> values, List<List<Header>> headersList) {
         Properties props = new Properties();
-        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, getBootstrapServers());
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
 
