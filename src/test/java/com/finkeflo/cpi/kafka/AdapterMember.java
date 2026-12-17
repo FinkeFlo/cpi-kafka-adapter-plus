@@ -151,6 +151,17 @@ class AdapterMember extends CpiKafkaPlusConsumer {
         initialized.setBoolean(this, false);
     }
 
+    /**
+     * Makes the next tick an emit cycle, as if the polling interval had passed (the private
+     * {@code lastEmitTimeMs} back to "never emitted"). Only for a member whose ticks run on the
+     * calling thread.
+     */
+    void forceNextEmit() throws Exception {
+        Field lastEmit = CpiKafkaPlusConsumer.class.getDeclaredField("lastEmitTimeMs");
+        lastEmit.setAccessible(true);
+        lastEmit.setLong(this, 0L);
+    }
+
     private Object field(String name) {
         try {
             Field field = CpiKafkaPlusConsumer.class.getDeclaredField(name);

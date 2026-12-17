@@ -59,6 +59,7 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.GroupType;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
@@ -130,8 +131,6 @@ public class ConsumerGroupProtocolIT {
         String topic = topic("two");
         String group = group("two");
         KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
-        produce(bootstrap, topic, 0, "p0", 10);
-        produce(bootstrap, topic, 1, "p1", 10);
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
         AdapterMember a = consumerMember(endpoint, group + "-a", deliveries.processor("a"));
@@ -139,17 +138,29 @@ public class ConsumerGroupProtocolIT {
         try (Admin admin = admin(bootstrap)) {
             a.start();
             b.start();
+            // Both members own one partition in a settled group before any record exists, so each
+            // member's share comes from its own partition.
+            ConsumerGroupDescription description = await().atMost(Duration.ofSeconds(60))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.groupState() == GroupState.STABLE
+                            && d.members().size() == 2 && partitionCounts(d).equals(List.of(1, 1)));
+            produce(bootstrap, topic, 0, "p0", 10);
+            produce(bootstrap, topic, 1, "p1", 10);
             await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
                     .until(() -> deliveries.total() >= 20 && lag(admin, group, topic, 2) == 0);
-            ConsumerGroupDescription description = await().atMost(Duration.ofSeconds(30))
-                    .pollInterval(Duration.ofMillis(500))
-                    .until(() -> describe(admin, group), d -> d.members().size() == 2);
-            report("twoStaticMembers", "group " + summary(description) + " deliveries " + deliveries.perMember());
+            ConsumerGroupDescription after = describe(admin, group);
+            report("twoStaticMembers", "group when stable " + summary(description) + "; after the records "
+                    + summary(after) + "; deliveries " + deliveries.perMember() + "; a " + a.rebalances + "; b "
+                    + b.rebalances);
 
             Assert.assertEquals(GroupType.CONSUMER, description.type());
             Assert.assertEquals(new HashSet<>(List.of(a.instanceId, b.instanceId)), instanceIds(description));
             Assert.assertEquals(deliveries.toString(), 20, deliveries.total());
             Assert.assertEquals("every record exactly once", Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertTrue("both members consumed: " + deliveries.perMember(),
+                    deliveries.count("a") > 0 && deliveries.count("b") > 0);
+            Assert.assertEquals("the assignment stayed as it was: " + summary(after), partitionsOf(description),
+                    partitionsOf(after));
             Assert.assertEquals(0, lag(admin, group, topic, 2));
             Assert.assertEquals(GroupProtocol.CONSUMER, a.currentGroupProtocol());
             Assert.assertEquals(GroupProtocol.CONSUMER, b.currentGroupProtocol());
@@ -493,7 +504,11 @@ public class ConsumerGroupProtocolIT {
     // Keep-alive polls
     // ------------------------------------------------------------------------------------------
 
-    /** Counterpart of {@code KeepAlivePollIT.keepAlivePollDoesNotConsumeOrCommit}, ticks on this thread. */
+    /**
+     * Counterpart of {@code KeepAlivePollIT.keepAlivePollDoesNotConsumeOrCommit}, ticks on this thread:
+     * keep-alive polls neither deliver nor commit (first member, then a fresh one), and they skip
+     * nothing (the next emit of the same client delivers what they had fetched and rewound).
+     */
     @Test
     public void keepAlivePollsNeitherDeliverNorSkipUnderConsumerProtocol() throws Exception {
         String bootstrap = broker44();
@@ -522,16 +537,18 @@ public class ConsumerGroupProtocolIT {
             await().pollDelay(Duration.ZERO).atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(200))
                     .until(() -> consumer1.poll() == 0 && ++keepAlivePolls[0] >= 6);
             Assert.assertEquals("a keep-alive poll must not consume records", 2, first.total());
+            Assert.assertEquals("a keep-alive poll must not commit", Long.valueOf(2L),
+                    committed(admin, group).get(new TopicPartition(topic, 0)));
             Assert.assertEquals(GroupProtocol.CONSUMER, consumer1.currentGroupProtocol());
         } finally {
             stopAll(consumer1);
         }
 
         // A fresh member of the same group still sees k3/k4: the keep-alive polls neither committed
-        // nor moved the position.
+        // nor moved the committed position.
         Deliveries second = new Deliveries();
         AdapterMember consumer2 = manualMember(endpoint, group + "-2", second.processor("2"));
-        try {
+        try (Admin admin = admin(bootstrap)) {
             consumer2.start();
             await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
                     .until(() -> {
@@ -540,6 +557,33 @@ public class ConsumerGroupProtocolIT {
                     });
             Assert.assertEquals("the new member sees exactly the 2 records not consumed", List.of("v3", "v4"),
                     second.values());
+
+            // No skip: records that arrive between two emits, fetched and rewound by the keep-alive
+            // polls, all come with the next emit of the same client. Committing nothing, a missing
+            // rewind would not show in the group's offsets, only here.
+            TopicPartition partition = new TopicPartition(topic, 0);
+            long positionBefore = consumer2.client().position(partition);
+            KafkaTestInfrastructure.produceStringMessages(bootstrap, topic, List.of("k5", "k6"), List.of("v5", "v6"));
+            int[] keepAlivePolls = {0};
+            await().pollDelay(Duration.ZERO).atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> consumer2.poll() == 0 && ++keepAlivePolls[0] >= 6);
+            Assert.assertEquals("a keep-alive poll must not consume records", 2, second.total());
+            Assert.assertEquals("keep-alive polls leave the position where the last emit ended", positionBefore,
+                    consumer2.client().position(partition));
+            // Emit ticks, without waiting out the 3600 s interval. Each tick is made an emit, because one
+            // fetch need not return both records and an emit restarts the interval.
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> {
+                        consumer2.forceNextEmit();
+                        consumer2.poll();
+                        return second.total() >= 4;
+                    });
+            Assert.assertEquals("the next emit delivers exactly the records the keep-alive polls rewound",
+                    List.of("v3", "v4", "v5", "v6"), second.values());
+            Assert.assertEquals(Collections.emptyMap(), second.duplicates());
+            await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> Long.valueOf(6L).equals(committed(admin, group).get(partition)));
+            Assert.assertEquals(GroupProtocol.CONSUMER, consumer2.currentGroupProtocol());
         } finally {
             stopAll(consumer2);
         }
@@ -1076,6 +1120,14 @@ public class ConsumerGroupProtocolIT {
 
     private static Set<String> instanceIds(ConsumerGroupDescription description) {
         return description.members().stream().map(m -> m.groupInstanceId().orElse("-")).collect(Collectors.toSet());
+    }
+
+    private static Map<String, Set<TopicPartition>> partitionsOf(ConsumerGroupDescription description) {
+        Map<String, Set<TopicPartition>> result = new TreeMap<>();
+        for (MemberDescription m : description.members()) {
+            result.put(m.groupInstanceId().orElse("-"), m.assignment().topicPartitions());
+        }
+        return result;
     }
 
     private static List<Integer> partitionCounts(ConsumerGroupDescription description) {
