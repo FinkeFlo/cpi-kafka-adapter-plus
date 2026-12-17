@@ -707,7 +707,7 @@ public class GroupProtocolCharacterizationIT {
             for (String name : new String[] {"group.consumer.migration.policy",
                     "group.consumer.session.timeout.ms", "group.consumer.min.session.timeout.ms",
                     "group.consumer.heartbeat.interval.ms", "group.consumer.min.heartbeat.interval.ms",
-                    "group.coordinator.rebalance.protocols"}) {
+                    "group.coordinator.rebalance.protocols", "group.consumer.max.size"}) {
                 result.put(name, config.get(name) == null ? null : config.get(name).value());
             }
             return result;

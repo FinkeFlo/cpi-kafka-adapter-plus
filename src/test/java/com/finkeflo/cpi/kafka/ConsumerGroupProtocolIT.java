@@ -347,6 +347,70 @@ public class ConsumerGroupProtocolIT {
         }
     }
 
+    /**
+     * The other refusals of the online upgrade fall back as well (review of #329): here the running
+     * Classic group has two members and the broker allows one per consumer group, so it answers the
+     * consumer-protocol joiner with {@code GroupIdNotFoundException} "Cannot upgrade classic group
+     * &lt;g&gt; to consumer group because the group size exceeds the consumer group maximum size.",
+     * under the default migration policy. Up to the review this was a fatal group error that rebuilt
+     * the client on the consumer protocol, in a loop, without ever joining.
+     */
+    @Test
+    public void oversizedClassicGroupFallsBack_4_4() throws Exception {
+        String bootstrap = broker44ConsumerMaxSizeOne();
+        String topic = topic("oversize");
+        String group = group("oversize");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 3);
+        for (int partition = 0; partition < 3; partition++) {
+            produce(bootstrap, topic, partition, "a", 4);
+        }
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember classicA = AdapterMember.scheduled(endpoint, group + "-classic-a",
+                deliveries.processor("classic-a"), GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
+        AdapterMember classicB = AdapterMember.scheduled(endpoint, group + "-classic-b",
+                deliveries.processor("classic-b"), GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
+        AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
+        try (Admin admin = admin(bootstrap)) {
+            classicA.start();
+            classicB.start();
+            await().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 12 && lag(admin, group, topic, 3) == 0
+                            && describe(admin, group).members().size() == 2);
+
+            consumer.start();
+            ConsumerGroupDescription joined = await().atMost(Duration.ofSeconds(90))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.members().size() == 3
+                            && d.members().stream().allMatch(m -> !m.assignment().topicPartitions().isEmpty()));
+            for (int partition = 0; partition < 3; partition++) {
+                produce(bootstrap, topic, partition, "b", 10);
+            }
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 42 && lag(admin, group, topic, 3) == 0);
+            List<String> fallbacks = lines(group, FALLBACK);
+            report("oversizedClassicGroup", "group " + summary(joined) + "; fallback " + fallbacks
+                    + "; deliveries " + deliveries.perMember());
+
+            Assert.assertEquals(String.join("\n", fallbacks), 1, fallbacks.size());
+            Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains(
+                    "reason='the broker does not upgrade the classic group to the consumer group protocol' "
+                    + "exception=org.apache.kafka.common.errors.GroupIdNotFoundException"));
+            Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains(
+                    "because the group size exceeds the consumer group maximum size"));
+            Assert.assertEquals(Collections.emptyList(), lines(group, "consumer.groupProtocol.clientFailed"));
+            Assert.assertEquals(GroupProtocol.CLASSIC, consumer.currentGroupProtocol());
+            Assert.assertEquals(List.of("consumer", "classic"), selected(group, consumer.instanceId));
+            Assert.assertEquals("a fallback is no failed poll", Collections.emptyList(), lines(group, "poll: FAILED"));
+            Assert.assertEquals(GroupType.CLASSIC, joined.type());
+            Assert.assertEquals(deliveries.toString(), 42, deliveries.total());
+            Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertTrue(deliveries.perMember().toString(), deliveries.count("consumer") > 0);
+        } finally {
+            stopAll(consumer, classicB, classicA);
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // Handoff and lost partitions
     // ------------------------------------------------------------------------------------------
@@ -744,6 +808,56 @@ public class ConsumerGroupProtocolIT {
                     tookMs <= cooldownMs + 15_000L);
             Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
             Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    /**
+     * The reference for {@link #uncleanRestartWithSameStaticIdIsBounded} (review of #329): under the
+     * classic protocol the broker replaces the static member that a killed worker left behind at the
+     * next JoinGroup with the same {@code group.instance.id}, so the new incarnation delivers at once,
+     * without a fencing and without a cooldown. Under the consumer protocol it waits one cooldown.
+     */
+    @Test
+    public void uncleanRestartWithSameStaticIdUnderClassicTakesOverAtOnce() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("cunclean");
+        String group = group("cunclean");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "r", 3);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        String instanceId = group + "-m";
+        AdapterMember member = AdapterMember.scheduled(endpoint, instanceId, deliveries.processor("m"),
+                GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
+        try (Admin admin = admin(bootstrap)) {
+            Properties props = member.buildConsumerProperties();
+            Assert.assertNotEquals("consumer", props.get(ConsumerConfig.GROUP_PROTOCOL_CONFIG));
+            Process old = CrashingMember.start(props, topic);
+            try {
+                CrashingMember.awaitAssigned(old, Duration.ofSeconds(60));
+            } finally {
+                old.destroyForcibly().waitFor(30, TimeUnit.SECONDS);
+            }
+            ConsumerGroupDescription orphaned = describe(admin, group);
+            Assert.assertEquals("the old incarnation is still registered: " + summary(orphaned),
+                    Set.of(instanceId), instanceIds(orphaned));
+
+            int mark = lines(group, "").size();
+            long startedAt = System.currentTimeMillis();
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> deliveries.total() >= 3);
+            long tookMs = deliveries.firstAt() - startedAt;
+            report("uncleanRestart classic", "group after the old incarnation went away: " + summary(orphaned)
+                    + "; first delivery " + tookMs + " ms after start()");
+
+            assertNoStaticConflict(since(group, mark));
+            Assert.assertEquals(Collections.emptyList(), since(group, mark).stream()
+                    .filter(l -> COOLDOWN.matcher(l).find()).collect(Collectors.toList()));
+            Assert.assertTrue("first delivery " + tookMs + " ms after start", tookMs < 15_000L);
+            Assert.assertEquals(GroupProtocol.CLASSIC, member.currentGroupProtocol());
         } finally {
             stopAll(member);
         }
@@ -1221,18 +1335,34 @@ public class ConsumerGroupProtocolIT {
         return broker("4.4-group.version=0", KafkaTestInfrastructure.APACHE_KAFKA_4_4, null, true);
     }
 
+    /** Default migration policy, but at most one member per consumer group ({@code group.consumer.max.size}). */
+    private static String broker44ConsumerMaxSizeOne() {
+        return broker("4.4-consumer.max.size=1", KafkaTestInfrastructure.APACHE_KAFKA_4_4, null, false,
+                Collections.singletonMap("KAFKA_GROUP_CONSUMER_MAX_SIZE", "1"));
+    }
+
     /**
      * Starts (once) a broker with {@link KafkaTestInfrastructure#FAST_GROUP_TIMEOUTS} and checks the
      * configuration it really runs with.
      */
     private static synchronized String broker(String key, String image, String migrationPolicy,
             boolean groupVersionZero) {
+        return broker(key, image, migrationPolicy, groupVersionZero, Collections.<String, String>emptyMap());
+    }
+
+    /**
+     * As {@link #broker(String, String, String, boolean)}, with further broker variables
+     * ({@code KAFKA_GROUP_CONSUMER_MAX_SIZE} is checked against the configuration the broker runs with).
+     */
+    private static synchronized String broker(String key, String image, String migrationPolicy,
+            boolean groupVersionZero, Map<String, String> extraEnv) {
         KafkaContainer container = BROKERS.get(key);
         if (container == null) {
             Map<String, String> env = new HashMap<>(KafkaTestInfrastructure.FAST_GROUP_TIMEOUTS);
             if (migrationPolicy != null) {
                 env.put("KAFKA_GROUP_CONSUMER_MIGRATION_POLICY", migrationPolicy);
             }
+            env.putAll(extraEnv);
             container = KafkaTestInfrastructure.startKraftBroker(image, env);
             BROKERS.put(key, container);
             String bootstrap = container.getBootstrapServers();
@@ -1240,6 +1370,10 @@ public class ConsumerGroupProtocolIT {
             Assert.assertEquals(migrationPolicy == null ? "bidirectional" : migrationPolicy,
                     effective.get("group.consumer.migration.policy"));
             Assert.assertEquals("10000", effective.get("group.consumer.session.timeout.ms"));
+            if (extraEnv.containsKey("KAFKA_GROUP_CONSUMER_MAX_SIZE")) {
+                Assert.assertEquals(extraEnv.get("KAFKA_GROUP_CONSUMER_MAX_SIZE"),
+                        effective.get("group.consumer.max.size"));
+            }
             if (groupVersionZero) {
                 try {
                     GroupProtocolCharacterizationIT.downgradeGroupVersionToZero(bootstrap);

@@ -188,6 +188,48 @@ public class PollFailureClassifierTest {
                 GroupProtocol.CONSUMER, false);
     }
 
+    /**
+     * The broker's other refusals of the online upgrade (GroupMetadataManager.validateOnlineUpgrade and
+     * convertToConsumerGroup, identical in Kafka 4.0 and 4.4): all start with "Cannot upgrade classic group".
+     */
+    private static final String[] OTHER_UPGRADE_REFUSALS = {
+        "Cannot upgrade classic group g to consumer group because the group does not use the consumer "
+                + "embedded protocol.",
+        "Cannot upgrade classic group g to consumer group because the group size exceeds the consumer group "
+                + "maximum size.",
+        "Cannot upgrade classic group g to consumer group because the embedded consumer protocol is malformed.",
+        "Cannot upgrade classic group g to consumer group because an unsupported custom assignor is in use. "
+                + "Please refer to the documentation or switch to a default assignor before re-attempting the "
+                + "upgrade.",
+    };
+
+    @Test
+    public void everyRefusedUpgradeBeforeFirstJoinFallsBack() {
+        for (String message : OTHER_UPGRADE_REFUSALS) {
+            assertKind(Kind.PROTOCOL_UNSUPPORTED, new GroupIdNotFoundException(message), GroupProtocol.CONSUMER, false);
+            assertKind(Kind.PROTOCOL_UNSUPPORTED, new KafkaException("wrapped", new GroupIdNotFoundException(message)),
+                    GroupProtocol.CONSUMER, false);
+        }
+    }
+
+    @Test
+    public void everyRefusedUpgradeAfterJoinOrUnderClassicIsNoFallback() {
+        for (String message : OTHER_UPGRADE_REFUSALS) {
+            assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException(message), GroupProtocol.CONSUMER, true);
+            assertKind(Kind.OTHER, new GroupIdNotFoundException(message), GroupProtocol.CLASSIC, false);
+            assertKind(Kind.OTHER, new GroupIdNotFoundException(message), GroupProtocol.CLASSIC, true);
+        }
+    }
+
+    @Test
+    public void onlyTheStartOfTheMessageMarksARefusedUpgrade() {
+        // The prefix elsewhere in the message, or in another exception class, is no refused upgrade.
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException("Consumer group g not found. Cannot upgrade "
+                + "classic group g to consumer group because online upgrade is disabled."),
+                GroupProtocol.CONSUMER, false);
+        assertKind(Kind.CLIENT_FAILED, new InvalidRequestException(UPGRADE_DISABLED), GroupProtocol.CONSUMER, false);
+    }
+
     @Test
     public void upgradeDisabledAfterJoinIsNotAFallback() {
         // After the join it ends the client like any other fatal group error, without a fallback.

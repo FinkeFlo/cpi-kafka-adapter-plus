@@ -70,8 +70,16 @@ final class PollFailureClassifier {
      * Kafka 4.0 and 4.4 send them identically (#326, findings of Task 1). The class alone does not
      * tell them apart: a third message, "Consumer group <g> not found.", means the group was deleted.
      */
-    /** "Cannot upgrade classic group <g> to consumer group because online upgrade is disabled." */
-    private static final String ONLINE_UPGRADE_DISABLED = "online upgrade is disabled";
+    /**
+     * Start of every message with which the broker refuses to upgrade the running Classic group of
+     * this consumer to a consumer group ({@code GroupMetadataManager.validateOnlineUpgrade} and
+     * {@code convertToConsumerGroup}, identical in Kafka 4.0 and 4.4): "Cannot upgrade classic group
+     * &lt;g&gt; to consumer group because" online upgrade is disabled, the group does not use the
+     * consumer embedded protocol, the group size exceeds the consumer group maximum size
+     * ({@code group.consumer.max.size}), the embedded consumer protocol is malformed, or an
+     * unsupported custom assignor is in use.
+     */
+    private static final String CANNOT_UPGRADE_CLASSIC_GROUP = "cannot upgrade classic group";
     /**
      * "Group <g> is not a consumer group.": a still running Classic incarnation with the same
      * static id took the group back from this consumer-protocol member.
@@ -161,7 +169,8 @@ final class PollFailureClassifier {
      * {@link GroupProtocol#CONSUMER}, or {@code null}. Only under that protocol: an
      * {@link UnsupportedVersionException} with any message (the cluster lacks KIP-848, or the
      * client found the API missing), or, before the first join, a {@link GroupIdNotFoundException}
-     * saying the broker does not upgrade the existing Classic group online.
+     * whose message starts with "Cannot upgrade classic group": the broker does not upgrade the
+     * existing Classic group online, for whichever of its reasons.
      */
     static Throwable findProtocolUnsupportedCause(Throwable failure, GroupProtocol protocol, boolean joinedOnce) {
         if (protocol != GroupProtocol.CONSUMER) {
@@ -172,7 +181,7 @@ final class PollFailureClassifier {
                 return current;
             }
             if (!joinedOnce && current instanceof GroupIdNotFoundException
-                    && messageContains(current, ONLINE_UPGRADE_DISABLED)) {
+                    && messageStartsWith(current, CANNOT_UPGRADE_CLASSIC_GROUP)) {
                 return current;
             }
         }
@@ -232,6 +241,11 @@ final class PollFailureClassifier {
             }
         }
         return false;
+    }
+
+    private static boolean messageStartsWith(Throwable t, String text) {
+        String message = t.getMessage();
+        return message != null && message.toLowerCase(Locale.ROOT).startsWith(text);
     }
 
     private static boolean messageContains(Throwable t, String text) {
