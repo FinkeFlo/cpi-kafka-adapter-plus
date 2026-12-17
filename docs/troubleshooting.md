@@ -547,7 +547,7 @@ Restarts with the same static `group.instance.id`:
 - after a worker died without closing its consumer, the broker still holds the old member, and the
   new one gets `poll: UnreleasedInstanceIdException` and one cooldown of 50 seconds plus up to 10
   seconds. In the tests the first record arrived about 55 seconds after the start; under the classic
-  protocol the new incarnation replaced the old member at once and delivered within a second. A
+  protocol the new incarnation replaced the old member at once, without a cooldown. A
   cooldown that repeats means another consumer really uses the same id: see
   [`poll: FencedInstanceIdException`](#poll-fencedinstanceidexception).
 
@@ -567,9 +567,8 @@ A rollback to 1.6.1 has one more consequence: the 1.6.1 ESA does not contain met
 (see `VERSIONING.md`). Every sender channel on line 1.7, that is every channel that got
 **Group Protocol** with *Update Version*, also one switched to *Classic*, and every channel created
 or recreated on 1.7, can then no longer be deployed (`This component … is not supported in Cloud
-Integration profile`) until the integration flow goes back to a version from before the update or
-the channel is recreated, which then gets line 1.6. Before switching channels to *Classic* with
-*Update Version*, decide whether a rollback to 1.6.1 must stay possible.
+Integration profile`). Before switching channels to *Classic* with *Update Version*, decide whether
+a rollback to 1.6.1 must stay possible.
 
 ### `class-warmup.*` at start-up
 
