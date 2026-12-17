@@ -710,6 +710,13 @@ public class CpiKafkaPlusConsumerTest {
                 CpiKafkaPlusConsumer.initialGroupProtocol(protocolTestEndpoint()));
     }
 
+    @Test
+    public void initialGroupProtocolIsClassicWhenChosen() throws Exception {
+        CpiKafkaPlusEndpoint endpoint = protocolTestEndpoint("&groupProtocol=classic");
+        Assert.assertEquals("classic", endpoint.getGroupProtocol());
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(endpoint));
+    }
+
     private DefaultCamelContext protocolCtx;
 
     @After
@@ -721,6 +728,10 @@ public class CpiKafkaPlusConsumerTest {
     }
 
     private CpiKafkaPlusEndpoint protocolTestEndpoint() {
+        return protocolTestEndpoint("");
+    }
+
+    private CpiKafkaPlusEndpoint protocolTestEndpoint(String extraParams) {
         if (protocolCtx == null) {
             protocolCtx = new DefaultCamelContext();
             protocolCtx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());
@@ -728,7 +739,7 @@ public class CpiKafkaPlusConsumerTest {
         }
         return (CpiKafkaPlusEndpoint) protocolCtx.getEndpoint(
                 "cpi-kafka-plus:test-topic?bootstrapServers=localhost:9092&groupId=protocol-group"
-                        + "&securityProtocol=PLAINTEXT");
+                        + "&securityProtocol=PLAINTEXT" + extraParams);
     }
 
     private CpiKafkaPlusConsumer consumerWith(GroupProtocol protocol) {

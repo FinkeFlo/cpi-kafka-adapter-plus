@@ -129,6 +129,11 @@ final class SenderConfigValidator {
                     + UiLabels.quote(endpoint.getGroupId())
                     + ". The consumer cannot join a consumer group without it.");
         }
+        String groupProtocol = endpoint.getGroupProtocol() == null ? null : endpoint.getGroupProtocol().trim();
+        if (!"AUTO".equalsIgnoreCase(groupProtocol) && !"CLASSIC".equalsIgnoreCase(groupProtocol)) {
+            throw new IllegalArgumentException(UiLabels.field("groupProtocol") + " must be AUTO (Automatic) or "
+                    + "CLASSIC (Classic), got: " + UiLabels.quote(endpoint.getGroupProtocol()));
+        }
         String commitStrategy = endpoint.getCommitStrategy();
         if (!"BATCH_COMPLETE".equalsIgnoreCase(commitStrategy) && !"AUTO".equalsIgnoreCase(commitStrategy)) {
             throw new IllegalArgumentException(UiLabels.field("commitStrategy")

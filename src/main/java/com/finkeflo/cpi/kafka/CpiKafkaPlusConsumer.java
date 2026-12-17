@@ -1640,10 +1640,16 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     }
 
     /**
-     * The group protocol a start begins with (#326). Still {@link GroupProtocol#CLASSIC} for every
-     * endpoint until the consumer protocol is switched on.
+     * The group protocol a start begins with (#326): {@link GroupProtocol#CLASSIC} when Group Protocol
+     * is CLASSIC (any letter case, spaces around it ignored). Runs before the start checks, so it must
+     * not fail on a value they reject. Every other value still starts with CLASSIC until the consumer
+     * protocol is switched on.
      */
     static GroupProtocol initialGroupProtocol(CpiKafkaPlusEndpoint endpoint) {
+        String chosen = endpoint.getGroupProtocol();
+        if (chosen != null && "CLASSIC".equalsIgnoreCase(chosen.trim())) {
+            return GroupProtocol.CLASSIC;
+        }
         return GroupProtocol.CLASSIC;
     }
 
