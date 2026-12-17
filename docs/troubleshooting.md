@@ -467,7 +467,9 @@ turn, so the two take turns and both stall.
 Under the consumer group protocol the same conflict shows up as `poll: UnreleasedInstanceIdException`
 (the id is still owned by another member) or `FencedInstanceIdException`, and as
 `GroupIdNotFoundException` "Group <g> is not a consumer group." when a classic member with the same
-id took the group back. The cooldown starts at 50 seconds plus up to 10 seconds, since the broker
+id took the group back. The two consumers no longer take turns: the one that holds the id keeps
+consuming, and the second is refused with `UnreleasedInstanceIdException` after every cooldown for as
+long as the first one runs. The cooldown starts at 50 seconds plus up to 10 seconds, since the broker
 holds the old member for its `group.consumer.session.timeout.ms` (default 45 s), and doubles up to
 2 minutes as above. A single such line after a worker restart is expected: see
 [The consumer group protocol (KIP-848)](#the-consumer-group-protocol-kip-848).
@@ -498,9 +500,13 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
   - `UnsupportedVersionException` ("The cluster does not support the new CONSUMER group
     protocol..."): the broker does not support KIP-848 (for example Kafka 3.9) or has the feature
     `group.version` at 0;
-  - `GroupIdNotFoundException` "Cannot upgrade classic group <g> to consumer group because online
-    upgrade is disabled.": the group is already running on the classic protocol and the broker's
-    `group.consumer.migration.policy` is `disabled`.
+  - `GroupIdNotFoundException` "Cannot upgrade classic group <g> to consumer group because ...": the
+    group is already running on the classic protocol and the broker refuses to upgrade it. The rest
+    of the message says why: "online upgrade is disabled" (the broker's
+    `group.consumer.migration.policy` is `disabled`), "the group size exceeds the consumer group
+    maximum size" (the classic group has more members than `group.consumer.max.size`), "the group
+    does not use the consumer embedded protocol", "the embedded consumer protocol is malformed" or
+    "an unsupported custom assignor is in use".
 
   On such a broker every start of the channel, on every node, shows the same sequence:
   `consumer.groupProtocol.selected` with `groupProtocol=consumer`, this `consumer.groupProtocol.fallback`
@@ -540,19 +546,30 @@ Restarts with the same static `group.instance.id`:
   about 0.2 seconds after the start, with no cooldown;
 - after a worker died without closing its consumer, the broker still holds the old member, and the
   new one gets `poll: UnreleasedInstanceIdException` and one cooldown of 50 seconds plus up to 10
-  seconds. In the tests the first record arrived about 55 seconds after the start. A cooldown that
-  repeats means another consumer really uses the same id: see
+  seconds. In the tests the first record arrived about 55 seconds after the start; under the classic
+  protocol the new incarnation replaced the old member at once and delivered within a second. A
+  cooldown that repeats means another consumer really uses the same id: see
   [`poll: FencedInstanceIdException`](#poll-fencedinstanceidexception).
 
 **Back to the classic protocol.** Set **Group Protocol** to *Classic* and redeploy the integration
-flow. Sender channels on metadata version 1.2 to 1.6 get the field with *Update Version*; channels
-on 1.0 and 1.1 do not have it and have to be recreated (#219), until then they rely on the automatic
-fallback. Each member switches on its next start. While other members still use the consumer
-protocol, a classic member can join the group with `group.consumer.migration.policy`
-`bidirectional` (the default) or `upgrade`; with `disabled` it is refused from Kafka 4.2.2 on
-(`consumer.groupProtocol.stranded` after a fallback). Once the last consumer-protocol member has
-left, the group goes back to classic after about the broker's session plus one classic rebalance,
-with `bidirectional` or `downgrade`. The same holds for a rollback of the adapter to 1.6.1.
+flow. Sender channels on metadata version 1.2 to 1.6 get the field with *Update Version*. Channels
+on 1.0 and 1.1 have no per-channel opt-out: they do not have the field and cannot use *Update
+Version* (#219), so they rely on the automatic fallback until they are recreated. There is no
+adapter-wide switch. Each member switches on its next start. While other members still use the
+consumer protocol, a classic member can join the group unless `group.consumer.migration.policy` is
+`disabled`: with `disabled` it is refused from Kafka 4.2.2 on (`consumer.groupProtocol.stranded`
+after a fallback), Kafka 4.0 accepted it. Once the last consumer-protocol member has left, the group
+goes back to classic after about the broker's session plus one classic rebalance, with
+`bidirectional` (the default) or `downgrade`; with `upgrade` it stays a consumer group whose classic
+members keep consuming. The same holds for a rollback of the adapter to 1.6.1.
+
+A rollback to 1.6.1 has one more consequence: the 1.6.1 ESA does not contain metadata line 1.7
+(see `VERSIONING.md`). Every sender channel on line 1.7, that is every channel that got
+**Group Protocol** with *Update Version*, also one switched to *Classic*, and every channel created
+or recreated on 1.7, can then no longer be deployed (`This component … is not supported in Cloud
+Integration profile`) until the integration flow goes back to a version from before the update or
+the channel is recreated, which then gets line 1.6. Before switching channels to *Classic* with
+*Update Version*, decide whether a rollback to 1.6.1 must stay possible.
 
 ### `class-warmup.*` at start-up
 
