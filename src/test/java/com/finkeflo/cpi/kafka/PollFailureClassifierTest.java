@@ -22,7 +22,20 @@ package com.finkeflo.cpi.kafka;
 
 import javax.net.ssl.SSLHandshakeException;
 
+import org.apache.kafka.clients.consumer.NoOffsetForPartitionException;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.DisconnectException;
+import org.apache.kafka.common.errors.GroupMaxSizeReachedException;
+import org.apache.kafka.common.errors.InterruptException;
+import org.apache.kafka.common.errors.InvalidRequestException;
+import org.apache.kafka.common.errors.NotCoordinatorException;
+import org.apache.kafka.common.errors.RecordDeserializationException;
+import org.apache.kafka.common.errors.UnknownServerException;
+import org.apache.kafka.common.errors.UnsupportedAssignorException;
+import org.apache.kafka.common.errors.WakeupException;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.GroupAuthorizationException;
@@ -177,20 +190,22 @@ public class PollFailureClassifierTest {
 
     @Test
     public void upgradeDisabledAfterJoinIsNotAFallback() {
-        assertKind(Kind.OTHER, new GroupIdNotFoundException(UPGRADE_DISABLED), GroupProtocol.CONSUMER, true);
+        // After the join it ends the client like any other fatal group error, without a fallback.
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException(UPGRADE_DISABLED), GroupProtocol.CONSUMER, true);
         assertKind(Kind.OTHER, new GroupIdNotFoundException(UPGRADE_DISABLED), GroupProtocol.CLASSIC, false);
     }
 
     @Test
-    public void groupNotFoundIsOtherEvenBeforeFirstJoin() {
-        assertKind(Kind.OTHER, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, false);
-        assertKind(Kind.OTHER, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, true);
+    public void groupNotFoundIsNoFallbackEvenBeforeFirstJoin() {
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, true);
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CLASSIC, true);
     }
 
     @Test
-    public void groupIdNotFoundWithNullMessageIsOther() {
-        assertKind(Kind.OTHER, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, false);
-        assertKind(Kind.OTHER, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, true);
+    public void groupIdNotFoundWithNullMessageIsNoFallback() {
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.CLIENT_FAILED, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, true);
     }
 
     @Test
@@ -215,9 +230,58 @@ public class PollFailureClassifierTest {
             assertKind(Kind.OTHER, new TimeoutException("broker timeout"), GroupProtocol.CONSUMER, joinedOnce);
             assertKind(Kind.NON_RETRYABLE, new GroupAuthorizationException("not authorized"),
                     GroupProtocol.CONSUMER, joinedOnce);
-            assertKind(Kind.OTHER, new InconsistentGroupProtocolException("incompatible protocols"),
+            assertKind(Kind.CLIENT_FAILED, new InconsistentGroupProtocolException("incompatible protocols"),
                     GroupProtocol.CONSUMER, joinedOnce);
+            assertKind(Kind.OTHER, new InconsistentGroupProtocolException("incompatible protocols"),
+                    GroupProtocol.CLASSIC, joinedOnce);
         }
+    }
+
+    // --- fatal group errors under the consumer protocol: the client is rebuilt ---
+
+    @Test
+    public void fatalGroupErrorsEndAConsumerProtocolClient() {
+        Throwable[] fatal = {
+            new GroupMaxSizeReachedException("The consumer group has reached its maximum capacity of 1 members."),
+            new InvalidRequestException("invalid request"),
+            new UnsupportedAssignorException("unsupported assignor"),
+            new UnknownServerException("an unknown error code"),
+            new KafkaException("wrapped", new GroupIdNotFoundException(GROUP_NOT_FOUND)),
+        };
+        for (Throwable failure : fatal) {
+            for (boolean joinedOnce : new boolean[] {false, true}) {
+                assertKind(Kind.CLIENT_FAILED, failure, GroupProtocol.CONSUMER, joinedOnce);
+                assertKind(Kind.OTHER, failure, GroupProtocol.CLASSIC, joinedOnce);
+            }
+        }
+    }
+
+    @Test
+    public void retriableAndClientSideFailuresKeepTheClient() {
+        Throwable[] kept = {
+            new TimeoutException("broker timeout"),
+            new NotCoordinatorException("not the coordinator"),
+            new DisconnectException("disconnected"),
+            new WakeupException(),
+            new InterruptException("interrupted"),
+            new RecordDeserializationException(RecordDeserializationException.DeserializationExceptionOrigin.VALUE,
+                    new TopicPartition("orders", 0), 5L, 0L, TimestampType.CREATE_TIME, null, null,
+                    new RecordHeaders(), "bad record", new IllegalStateException("bad")),
+            new KafkaException("plain client failure"),
+            new NoOffsetForPartitionException(new TopicPartition("orders", 0)),
+        };
+        for (Throwable failure : kept) {
+            assertKind(Kind.OTHER, failure, GroupProtocol.CONSUMER, true);
+        }
+    }
+
+    @Test
+    public void theClientFailedCauseIsTheMatchingLink() {
+        GroupIdNotFoundException gone = new GroupIdNotFoundException(GROUP_NOT_FOUND);
+        Assert.assertSame(gone, PollFailureClassifier.findClientFailedCause(
+                new KafkaException("wrapped", gone), GroupProtocol.CONSUMER));
+        Assert.assertNull(PollFailureClassifier.findClientFailedCause(gone, GroupProtocol.CLASSIC));
+        Assert.assertNull(PollFailureClassifier.findClientFailedCause(null, GroupProtocol.CONSUMER));
     }
 
     @Test

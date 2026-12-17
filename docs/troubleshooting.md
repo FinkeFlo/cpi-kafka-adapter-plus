@@ -489,8 +489,9 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
 
 - `consumer.groupProtocol.selected`: written for every consumer build, with `topic`, `groupId`,
   `groupProtocol` (`consumer` or `classic`) and `groupInstanceId`. A start normally writes one;
-  a fallback or a reconnect writes another. While the client cannot be created at all, the
-  repeated attempts log it only at the cadence of `consumer.init.failed`.
+  a fallback, a reconnect or a rebuild after `consumer.groupProtocol.clientFailed` writes
+  another. While the client cannot be created at all, the repeated attempts log it only at the
+  cadence of `consumer.init.failed`.
 - `consumer.groupProtocol.fallback`: the broker could not take the consumer under the consumer
   protocol before it joined, so it is rebuilt on the classic protocol for the rest of this start,
   without a cooldown. `reason`, `exception` and `message` say why:
@@ -509,6 +510,17 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
   are expected. The next start (redeploy, worker restart) tries the consumer protocol again and
   falls back again. Set **Group Protocol** to *Classic* to skip the attempt, the failed poll and
   the connection error.
+- `consumer.groupProtocol.clientFailed`: under the consumer protocol, the broker answered the
+  group heartbeat with an error the client cannot recover from, for example
+  `GroupIdNotFoundException` "Consumer group <g> not found." after the group was deleted,
+  `GroupMaxSizeReachedException` for a full group, or an error code the client does not know. Such a
+  client returns no records from then on without failing again, so the adapter closes it and builds
+  a new one on the next poll (another `consumer.groupProtocol.selected`), which joins the group
+  again; the channel reports a connection error until a poll of the new client succeeds. `exception`
+  and `message` give the broker's answer, and before the first join `action` adds that
+  **Group Protocol** = *Classic* forces the classic protocol. The emit poll writes a `poll: FAILED`
+  line before it. If the cause persists, every poll builds a new client; the line then repeats at
+  most every 5 minutes, with `rebuildsNotLogged` counting the rebuilds in between.
 - `consumer.groupProtocol.stranded`: after a fallback, the classic member is refused with
   `InconsistentGroupProtocolException` because consumer-protocol members still hold the group and
   the broker's `group.consumer.migration.policy` is `disabled` (Kafka 4.2.2 and later). The

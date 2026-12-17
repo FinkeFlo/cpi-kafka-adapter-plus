@@ -40,6 +40,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
+import org.apache.kafka.common.errors.GroupMaxSizeReachedException;
 import org.apache.kafka.common.errors.InconsistentGroupProtocolException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.SslAuthenticationException;
@@ -438,11 +439,11 @@ public class ConsumerPollFailureTest {
                 + "group protocol' exception=org.apache.kafka.common.errors.GroupIdNotFoundException message='"
                 + UPGRADE_DISABLED + "'");
 
+        // After the join it ended the client: rebuilt on the consumer protocol, no fallback.
         Tick afterJoin = tick(Path.EMIT, new GroupIdNotFoundException(UPGRADE_DISABLED), "SASL_SSL",
                 GroupProtocol.CONSUMER, true);
         Assert.assertEquals(GroupProtocol.CONSUMER, afterJoin.consumer.currentGroupProtocol());
-        Assert.assertEquals(1, afterJoin.field("consecutivePollFailures"));
-        assertClientKept(afterJoin);
+        assertClientFailed(afterJoin);
         assertNotLogged(afterJoin, "consumer.groupProtocol.fallback");
     }
 
@@ -598,10 +599,98 @@ public class ConsumerPollFailureTest {
             Tick tick = tick(Path.EMIT, new InconsistentGroupProtocolException(INCONSISTENT), "SASL_SSL",
                     protocol, false);
             Assert.assertEquals(protocol, tick.consumer.currentGroupProtocol());
-            Assert.assertEquals(1, tick.field("consecutivePollFailures"));
+            if (protocol == GroupProtocol.CONSUMER) {
+                // A consumer-protocol client the broker refused is over: rebuilt, not counted.
+                assertClientFailed(tick);
+            } else {
+                Assert.assertEquals(1, tick.field("consecutivePollFailures"));
+            }
             assertNotLogged(tick, "consumer.groupProtocol.stranded");
             assertNotLogged(tick, "consumer.groupProtocol.fallback");
         }
+    }
+
+    // --- a fatal group error under the consumer protocol: the client is over, rebuild it ---
+
+    private static final String GROUP_DELETED = "Consumer group g not found.";
+
+    @Test
+    public void aFatalGroupErrorRebuildsTheClient() throws Exception {
+        for (Path path : Path.values()) {
+            GroupIdNotFoundException failure = new GroupIdNotFoundException(GROUP_DELETED);
+            Tick tick = tick(path, failure, "SASL_SSL", GroupProtocol.CONSUMER, true);
+
+            if (path == Path.EMIT) {
+                Assert.assertSame(failure, tick.thrown);
+                assertFailedLineFirst(tick, "consumer.groupProtocol.clientFailed");
+            } else {
+                assertSwallowed(tick);
+                assertNotLogged(tick, "poll: FAILED");
+            }
+            assertClientFailed(tick);
+            assertLogged(tick, "ERROR " + CONSUMER + " - [CPI-KAFKA-PLUS-DIAG] consumer.groupProtocol.clientFailed "
+                    + "topic=orders groupId=g exception=org.apache.kafka.common.errors.GroupIdNotFoundException "
+                    + "message='" + GROUP_DELETED + "' joinedOnce=true action='rebuilding the consumer on the next "
+                    + "poll'");
+            Assert.assertEquals(GroupProtocol.CONSUMER, tick.consumer.currentGroupProtocol());
+            assertNotLogged(tick, "consumer.groupProtocol.fallback");
+            assertNotLogged(tick, "poll: closing consumer for reconnect");
+        }
+    }
+
+    @Test
+    public void aFatalGroupErrorBeforeTheJoinNamesTheClassicSwitch() throws Exception {
+        Tick tick = tick(Path.EMIT, new GroupIdNotFoundException(GROUP_DELETED), "SASL_SSL", GroupProtocol.CONSUMER,
+                false);
+        assertClientFailed(tick);
+        assertLogged(tick, "ERROR " + CONSUMER + " - [CPI-KAFKA-PLUS-DIAG] consumer.groupProtocol.clientFailed "
+                + "topic=orders groupId=g exception=org.apache.kafka.common.errors.GroupIdNotFoundException "
+                + "message='" + GROUP_DELETED + "' joinedOnce=false action='rebuilding the consumer on the next poll; "
+                + "the consumer group protocol has not joined the group yet, Group Protocol = Classic forces this "
+                + "channel onto the classic protocol'");
+        Assert.assertEquals("no fallback: the group was deleted, the broker supports the protocol",
+                GroupProtocol.CONSUMER, tick.consumer.currentGroupProtocol());
+    }
+
+    /**
+     * kafka-clients 4.4 throws a fatal heartbeat error from one poll only; the member is then in its
+     * terminal FATAL state and every later poll returns no records without throwing. Kept, that
+     * client would report the channel healthy while it consumes nothing.
+     */
+    @Test
+    public void aClientEndedByTheBrokerIsNotReportedHealthyBeforeItIsRebuilt() throws Exception {
+        for (Path path : new Path[] {Path.EMIT, Path.KEEP_ALIVE}) {
+            Tick tick = tick(path, new GroupIdNotFoundException(GROUP_DELETED), "SASL_SSL", GroupProtocol.CONSUMER,
+                    true, true);
+            Assert.assertNull("the ended client is gone", tick.field("kafkaConsumer"));
+            Assert.assertEquals(List.of(false), tick.tracing.published);
+
+            List<String> next = new ArrayList<>();
+            FailingKafkaConsumer rebuilt = runTickWith(tick, null, next);
+            Assert.assertEquals("the ended client was not polled again", 1, tick.client.polls);
+            Assert.assertEquals(1, rebuilt.polls);
+            Assert.assertEquals("healthy only after a poll of the rebuilt client", List.of(false, true),
+                    tick.tracing.published);
+        }
+    }
+
+    @Test
+    public void aRepeatedFatalGroupErrorRebuildsEveryTimeButLogsOnceInFiveMinutes() throws Exception {
+        Tick tick = tick(Path.EMIT, new GroupMaxSizeReachedException("The consumer group has reached its maximum "
+                + "capacity of 1 members."), "SASL_SSL", GroupProtocol.CONSUMER, true);
+        Assert.assertEquals(1, count(tick.lines, "consumer.groupProtocol.clientFailed"));
+
+        List<String> again = new ArrayList<>();
+        FailingKafkaConsumer second = runTickWith(tick, new GroupMaxSizeReachedException("full"), again);
+        Assert.assertEquals("rebuilt again", 1, second.closes);
+        Assert.assertEquals(Boolean.FALSE, tick.field("initialized"));
+        Assert.assertEquals("throttled for 5 minutes", 0, count(again, "consumer.groupProtocol.clientFailed"));
+
+        tick.set("lastClientFailedLogMs", System.currentTimeMillis() - 300_000L);
+        List<String> later = new ArrayList<>();
+        runTickWith(tick, new GroupMaxSizeReachedException("full"), later);
+        Assert.assertEquals(String.join("\n", later), 1, later.stream().filter(line ->
+                line.contains("consumer.groupProtocol.clientFailed") && line.contains("rebuildsNotLogged=1")).count());
     }
 
     // --- a wakeup on stop is not a failure ---
@@ -702,6 +791,19 @@ public class ConsumerPollFailureTest {
         Assert.assertEquals(0L, tick.field("fencedCooldownUntilMs"));
         Assert.assertEquals(0, tick.field("fencedBackoffAttempt"));
         assertPublishedOnce(tick, tick.failure);
+    }
+
+    /** The broker ended the client: closed for a rebuild on the next tick, reported, nothing counted. */
+    private static void assertClientFailed(Tick tick) throws Exception {
+        assertNoOtherBranch(tick);
+        Assert.assertEquals(Boolean.FALSE, tick.field("stoppedByErrorPolicy"));
+        assertClientClosed(tick);
+        Assert.assertEquals(0, tick.field("consecutivePollFailures"));
+        Assert.assertEquals(0L, tick.field("firstPollFailureMs"));
+        Assert.assertEquals(0L, tick.field("fencedCooldownUntilMs"));
+        Assert.assertEquals(0, tick.field("fencedBackoffAttempt"));
+        assertPublishedOnce(tick, tick.failure);
+        Assert.assertEquals(1, count(tick.lines, "consumer.groupProtocol.clientFailed"));
     }
 
     /** A static-member conflict under the consumer protocol: 50 s plus up to 10 s jitter. */
@@ -806,6 +908,12 @@ public class ConsumerPollFailureTest {
      */
     private Tick tick(Path path, Throwable failure, String securityProtocol, GroupProtocol protocol,
             boolean joinedOnce) throws Exception {
+        return tick(path, failure, securityProtocol, protocol, joinedOnce, false);
+    }
+
+    /** @param failOnce the client fails its first poll only and returns no records afterwards */
+    private Tick tick(Path path, Throwable failure, String securityProtocol, GroupProtocol protocol,
+            boolean joinedOnce, boolean failOnce) throws Exception {
         CpiKafkaPlusEndpoint endpoint = (CpiKafkaPlusEndpoint) ctx.getEndpoint("cpi-kafka-plus:orders"
                 + "?bootstrapServers=localhost:9092&groupId=g&pollingIntervalSeconds=600"
                 + "&securityProtocol=" + securityProtocol
@@ -815,7 +923,7 @@ public class ConsumerPollFailureTest {
         if (protocol != null) {
             consumer.useGroupProtocolForTest(protocol);
         }
-        Tick tick = new Tick(consumer, client(failure), new RecordingTracingHelper(endpoint), failure);
+        Tick tick = new Tick(consumer, client(failure, failOnce), new RecordingTracingHelper(endpoint), failure);
         tick.set("joinedOnce", joinedOnce);
         tick.set("kafkaConsumer", tick.client);
         tick.set("initialized", true);
@@ -857,7 +965,8 @@ public class ConsumerPollFailureTest {
 
     /**
      * Runs a further tick of the tick's consumer with a new, initialised client that fails its poll
-     * with {@code failure}, as the rebuild after a reconnect or a fallback would.
+     * with {@code failure} (none: returns no records), as the rebuild after a reconnect or a fallback
+     * would.
      */
     private FailingKafkaConsumer runTickWith(Tick tick, Throwable failure, List<String> lines) throws Exception {
         FailingKafkaConsumer next = client(failure);
@@ -903,7 +1012,11 @@ public class ConsumerPollFailureTest {
     }
 
     private FailingKafkaConsumer client(Throwable failure) {
-        FailingKafkaConsumer client = new FailingKafkaConsumer(failure);
+        return client(failure, false);
+    }
+
+    private FailingKafkaConsumer client(Throwable failure, boolean failOnce) {
+        FailingKafkaConsumer client = new FailingKafkaConsumer(failure, failOnce);
         clients.add(client);
         return client;
     }
@@ -976,18 +1089,21 @@ public class ConsumerPollFailureTest {
     }
 
     /**
-     * A Kafka client that never reaches a broker: {@code poll()} throws the given failure, and
-     * {@code close()} is only counted, so the test still sees which handler closed it. The client
-     * itself is released after the test.
+     * A Kafka client that never reaches a broker: {@code poll()} throws the given failure (always, or
+     * on the first poll only; none: never) and otherwise returns no records, and {@code close()} is
+     * only counted, so the test still sees which handler closed it. The client itself is released
+     * after the test.
      */
     private static final class FailingKafkaConsumer extends KafkaConsumer<byte[], byte[]> {
         private final Throwable failure;
+        private final boolean failOnce;
         int polls;
         int closes;
 
-        FailingKafkaConsumer(Throwable failure) {
+        FailingKafkaConsumer(Throwable failure, boolean failOnce) {
             super(config(), new ByteArrayDeserializer(), new ByteArrayDeserializer());
             this.failure = failure;
+            this.failOnce = failOnce;
         }
 
         private static Properties config() {
@@ -999,6 +1115,9 @@ public class ConsumerPollFailureTest {
         @Override
         public ConsumerRecords<byte[], byte[]> poll(Duration timeout) {
             polls++;
+            if (failure == null || (failOnce && polls > 1)) {
+                return ConsumerRecords.empty();
+            }
             if (failure instanceof RuntimeException) {
                 throw (RuntimeException) failure;
             }

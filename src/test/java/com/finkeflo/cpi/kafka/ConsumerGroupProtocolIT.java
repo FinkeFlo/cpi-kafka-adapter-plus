@@ -52,7 +52,9 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.MemberDescription;
+import org.apache.kafka.clients.admin.MemberToRemove;
 import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RemoveMembersFromConsumerGroupOptions;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
@@ -726,6 +728,80 @@ public class ConsumerGroupProtocolIT {
                     tookMs <= cooldownMs + 15_000L);
             Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
             Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Fatal group errors
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * A fatal group error ends a consumer-protocol client for good: kafka-clients 4.4 throws it from
+     * one poll, puts the member into its terminal FATAL state, and every later poll returns nothing.
+     * Here the group of a joined member is deleted (finding #13 of the characterization): the
+     * adapter rebuilds the client, which joins again and consumes records produced afterwards,
+     * instead of reporting a healthy channel that consumes nothing.
+     */
+    @Test
+    public void deletedGroupRebuildsTheClientAndConsumesAgain() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("gone");
+        String group = group("gone");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "a", 3);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember member = consumerMember(endpoint, group + "-m", deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 3 && lag(admin, group, topic, 1) == 0 && member.joinedOnce());
+            KafkaConsumer<byte[], byte[]> first = member.client();
+
+            // Both admin calls have to land between two heartbeats of the member (2 s); otherwise
+            // the removed member rejoins first, the group is not empty, and the delete is retried.
+            List<String> steps = new ArrayList<>();
+            boolean deleted = false;
+            for (int attempt = 1; attempt <= 10 && !deleted; attempt++) {
+                try {
+                    admin.removeMembersFromConsumerGroup(group, new RemoveMembersFromConsumerGroupOptions(
+                            Collections.singletonList(new MemberToRemove(member.instanceId)))).all().get();
+                    admin.deleteConsumerGroups(Collections.singletonList(group)).all().get();
+                    steps.add("attempt " + attempt + ": removed and deleted");
+                    deleted = true;
+                } catch (Exception e) {
+                    steps.add("attempt " + attempt + ": " + e.getCause());
+                    Thread.sleep(500L);
+                }
+            }
+            Assert.assertTrue("removeMembers + deleteConsumerGroups succeeded: " + steps, deleted);
+            long deletedAt = System.currentTimeMillis();
+
+            // The rebuilt client joins a new group and owns the partition again. Until it does, the
+            // group does not exist and describing it fails.
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500)).ignoreExceptions()
+                    .until(() -> describe(admin, group), d -> d.members().size() == 1
+                            && !d.members().iterator().next().assignment().topicPartitions().isEmpty());
+            long rejoinedAfterMs = System.currentTimeMillis() - deletedAt;
+            produce(bootstrap, topic, 0, "b", 5);
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.values().containsAll(List.of("b-v0", "b-v1", "b-v2", "b-v3", "b-v4")));
+            List<String> failed = lines(group, "consumer.groupProtocol.clientFailed");
+            report("deletedGroup", "admin steps " + steps + "; rejoined " + rejoinedAfterMs + " ms after the delete; "
+                    + "clientFailed " + failed + "; selected " + selected(group, member.instanceId) + "; group "
+                    + summary(describe(admin, group)) + "; rebalances " + member.rebalances);
+
+            Assert.assertEquals(String.join("\n", failed), 1, failed.size());
+            Assert.assertTrue(failed.get(0), failed.get(0).contains(
+                    "exception=org.apache.kafka.common.errors.GroupIdNotFoundException"));
+            Assert.assertTrue(failed.get(0), failed.get(0).contains("Consumer group " + group + " not found."));
+            Assert.assertNotSame("the client was rebuilt", first, member.client());
+            Assert.assertEquals(List.of("consumer", "consumer"), selected(group, member.instanceId));
+            Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
+            Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+            Assert.assertEquals(Collections.emptyList(), lines(group, FALLBACK));
         } finally {
             stopAll(member);
         }

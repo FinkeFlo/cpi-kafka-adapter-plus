@@ -24,11 +24,13 @@ import java.util.Locale;
 
 import javax.net.ssl.SSLHandshakeException;
 
+import org.apache.kafka.common.errors.ApiException;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.AuthorizationException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
 import org.apache.kafka.common.errors.InconsistentGroupProtocolException;
+import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.errors.UnreleasedInstanceIdException;
 import org.apache.kafka.common.errors.UnsupportedVersionException;
 
@@ -54,6 +56,11 @@ final class PollFailureClassifier {
         FENCED,
         /** An adapter update replaced the class space of the route (issue #148): polling stops. */
         CLASS_SPACE_GONE,
+        /**
+         * Under {@link GroupProtocol#CONSUMER}, the broker answered the group heartbeat with an error
+         * the client cannot recover from: the client is rebuilt (#326).
+         */
+        CLIENT_FAILED,
         /** Anything else; the emit poll and the keep-alive polls each handle it their own way. */
         OTHER
     }
@@ -84,8 +91,8 @@ final class PollFailureClassifier {
 
     /**
      * The kind of a failed poll: {@link Kind#NON_RETRYABLE}, then {@link Kind#PROTOCOL_UNSUPPORTED},
-     * then {@link Kind#FENCED}, then {@link Kind#CLASS_SPACE_GONE} are checked, and the first match
-     * wins. A failure whose cause chain holds both rejected credentials and a fenced member is
+     * then {@link Kind#FENCED}, then {@link Kind#CLASS_SPACE_GONE}, then {@link Kind#CLIENT_FAILED}
+     * are checked, and the first match wins. A failure whose cause chain holds both rejected credentials and a fenced member is
      * therefore {@link Kind#NON_RETRYABLE}.
      *
      * @param routeClass a class of the running route; its loader tells whether an adapter update
@@ -106,6 +113,9 @@ final class PollFailureClassifier {
         }
         if (isClassSpaceGoneFailure(failure, routeClass)) {
             return Kind.CLASS_SPACE_GONE;
+        }
+        if (findClientFailedCause(failure, protocol) != null) {
+            return Kind.CLIENT_FAILED;
         }
         return Kind.OTHER;
     }
@@ -183,6 +193,28 @@ final class PollFailureClassifier {
             }
             if (protocol == GroupProtocol.CONSUMER && current instanceof GroupIdNotFoundException
                     && messageContains(current, NOT_A_CONSUMER_GROUP)) {
+                return current;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The first link of the cause chain that ends a {@link GroupProtocol#CONSUMER} client for good,
+     * or {@code null}: a broker error ({@link ApiException}) that is no {@link RetriableException}.
+     * The client of kafka-clients 4.4 throws such a heartbeat error from one poll only and then
+     * stays in its terminal FATAL state, in which every later poll returns no records without
+     * throwing; only a new client joins again. Examples are a deleted group
+     * ({@link GroupIdNotFoundException} "Consumer group &lt;g&gt; not found."), a full group and an
+     * unknown error code. A record error is no broker error and stays with its own handling.
+     * Under {@link GroupProtocol#CLASSIC} always {@code null}: that client rejoins by itself.
+     */
+    static Throwable findClientFailedCause(Throwable failure, GroupProtocol protocol) {
+        if (protocol != GroupProtocol.CONSUMER) {
+            return null;
+        }
+        for (Throwable current : CauseChain.of(failure)) {
+            if (current instanceof ApiException && !(current instanceof RetriableException)) {
                 return current;
             }
         }

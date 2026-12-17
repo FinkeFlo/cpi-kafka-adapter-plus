@@ -79,6 +79,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private static final long FENCED_COOLDOWN_JITTER_MS = 10_000L;
     /** Minimum gap between two {@code consumer.groupProtocol.stranded} lines. */
     private static final long STRANDED_LOG_INTERVAL_MS = 300_000L;
+    /** Minimum gap between two {@code consumer.groupProtocol.clientFailed} lines. */
+    private static final long CLIENT_FAILED_LOG_INTERVAL_MS = 300_000L;
     static final int SESSION_TIMEOUT_MS = 30_000;
     // A pending Classic join needs another poll well within the session timeout (#325).
     private static final long KEEP_ALIVE_INTERVAL_SECONDS = SESSION_TIMEOUT_MS / 3 / 1000L;
@@ -176,6 +178,10 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private volatile boolean joinedOnce;
     /** When {@code consumer.groupProtocol.stranded} was last logged. 0 = not yet logged. */
     private long lastStrandedLogMs = 0L;
+    /** When {@code consumer.groupProtocol.clientFailed} was last logged. 0 = not yet logged. */
+    private long lastClientFailedLogMs = 0L;
+    /** Rebuilds after a failed client since the last {@code consumer.groupProtocol.clientFailed} line. */
+    private int clientFailedRebuildsNotLogged = 0;
 
     private final RecordProcessor.ConsumerCallback consumerCallback = new RecordProcessor.ConsumerCallback() {
         @Override
@@ -277,6 +283,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         lastEmitTimeMs = 0L;
         protocolSelector = new GroupProtocolSelector(initialGroupProtocol(endpoint));
         lastStrandedLogMs = 0L;
+        lastClientFailedLogMs = 0L;
+        clientFailedRebuildsNotLogged = 0;
 
         // Fail-fast: validate shared configuration (Schema Registry, JSON Schema, SASL)
         endpoint.validateConfiguration();
@@ -1059,7 +1067,16 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      *         own way
      */
     private boolean handleClassifiedPollFailure(Throwable failure) {
-        switch (PollFailureClassifier.classify(failure, getClass(), currentGroupProtocol(), joinedOnce)) {
+        return handleClassifiedPollFailure(failure, classifyPollFailure(failure));
+    }
+
+    private PollFailureClassifier.Kind classifyPollFailure(Throwable failure) {
+        return PollFailureClassifier.classify(failure, getClass(), currentGroupProtocol(), joinedOnce);
+    }
+
+    /** As {@link #handleClassifiedPollFailure(Throwable)}, for a failure already classified as {@code kind}. */
+    private boolean handleClassifiedPollFailure(Throwable failure, PollFailureClassifier.Kind kind) {
+        switch (kind) {
             case NON_RETRYABLE:
                 handleNonRetryablePollFailure(failure);
                 return true;
@@ -1070,6 +1087,9 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
                 return true;
             case CLASS_SPACE_GONE:
                 handleBundleWiringInvalidFailure(failure);
+                return true;
+            case CLIENT_FAILED:
+                handleClientFailed(failure);
                 return true;
             default:
                 logStrandedIfDue(failure);
@@ -1109,6 +1129,46 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         consecutivePollFailures = 0;
         firstPollFailureMs = 0L;
         return true;
+    }
+
+    /**
+     * Under {@link GroupProtocol#CONSUMER} the broker answered the group heartbeat with an error the
+     * client cannot recover from ({@link PollFailureClassifier#findClientFailedCause}), for example
+     * because the group was deleted (#326). kafka-clients throws it from one poll only; every later
+     * poll of that client returns no records without throwing, so the channel would look healthy
+     * and consume nothing. Closes the client, so that the next tick builds a new one that joins
+     * again, and reports a connection error until a poll of the new client succeeds. At most one
+     * rebuild per tick; the line is logged at most every {@link #CLIENT_FAILED_LOG_INTERVAL_MS}.
+     */
+    private void handleClientFailed(Throwable failure) {
+        Throwable cause = PollFailureClassifier.findClientFailedCause(failure, GroupProtocol.CONSUMER);
+        if (cause == null) {
+            cause = failure;
+        }
+        long now = System.currentTimeMillis();
+        if (lastClientFailedLogMs == 0L || now - lastClientFailedLogMs >= CLIENT_FAILED_LOG_INTERVAL_MS) {
+            AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.clientFailed")
+                    .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                    .with("exception", cause.getClass().getName())
+                    .with("message", cause.getMessage())
+                    .with("joinedOnce", joinedOnce)
+                    .withOptional("rebuildsNotLogged", clientFailedRebuildsNotLogged > 0
+                            ? clientFailedRebuildsNotLogged : null)
+                    .with("action", joinedOnce
+                            ? "rebuilding the consumer on the next poll"
+                            : "rebuilding the consumer on the next poll; the consumer group protocol has not "
+                                    + "joined the group yet, Group Protocol = Classic forces this channel onto "
+                                    + "the classic protocol"));
+            lastClientFailedLogMs = now;
+            clientFailedRebuildsNotLogged = 0;
+        } else {
+            clientFailedRebuildsNotLogged++;
+        }
+        reportConnectionError(failure);
+        initialized = false;
+        closeConsumerQuietly();
+        consecutivePollFailures = 0;
+        firstPollFailureMs = 0L;
     }
 
     /**
