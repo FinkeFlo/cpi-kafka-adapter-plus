@@ -1641,16 +1641,16 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
     /**
      * The group protocol a start begins with (#326): {@link GroupProtocol#CLASSIC} when Group Protocol
-     * is CLASSIC (any letter case, spaces around it ignored). Runs before the start checks, so it must
-     * not fail on a value they reject. Every other value still starts with CLASSIC until the consumer
-     * protocol is switched on.
+     * is CLASSIC (any letter case, spaces around it ignored), otherwise {@link GroupProtocol#CONSUMER}.
+     * Every other value, also none (a channel on metadata 1.0 to 1.6), starts with CONSUMER and may
+     * fall back once. Runs before the start checks, so it must not fail on a value they reject.
      */
     static GroupProtocol initialGroupProtocol(CpiKafkaPlusEndpoint endpoint) {
         String chosen = endpoint.getGroupProtocol();
         if (chosen != null && "CLASSIC".equalsIgnoreCase(chosen.trim())) {
             return GroupProtocol.CLASSIC;
         }
-        return GroupProtocol.CLASSIC;
+        return GroupProtocol.CONSUMER;
     }
 
     /** The group protocol {@link #buildConsumerProperties()} builds for. Package-private for tests. */

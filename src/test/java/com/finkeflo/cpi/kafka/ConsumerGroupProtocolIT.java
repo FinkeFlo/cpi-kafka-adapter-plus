@@ -231,7 +231,9 @@ public class ConsumerGroupProtocolIT {
         produce(bootstrap, topic, 1, "a", 5);
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
-        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"));
+        // Held on Classic: the default is the consumer protocol, and this member stands for the running Classic group.
+        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"),
+                GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
         AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
         try (Admin admin = admin(bootstrap)) {
             classic.start();
@@ -289,7 +291,9 @@ public class ConsumerGroupProtocolIT {
         produce(bootstrap, topic, 1, "a", 5);
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
-        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"));
+        // Held on Classic: the default is the consumer protocol, and this member stands for the running Classic group.
+        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"),
+                GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
         AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
         try (Admin admin = admin(bootstrap)) {
             classic.start();
@@ -378,7 +382,8 @@ public class ConsumerGroupProtocolIT {
                 Thread.sleep(15_000L);
             }
         });
-        GroupProtocol forced = protocol == GroupProtocol.CONSUMER ? GroupProtocol.CONSUMER : null;
+        // Forced either way: the Classic reference run must not take the consumer-protocol default.
+        GroupProtocol forced = protocol;
         result.a = AdapterMember.scheduled(endpoint, group + "-a", slow, forced, Collections.<String, Object>emptyMap());
         result.b = AdapterMember.scheduled(endpoint, group + "-b", result.deliveries.processor("b"), forced,
                 Collections.<String, Object>emptyMap());

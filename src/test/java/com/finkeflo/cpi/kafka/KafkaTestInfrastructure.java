@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -394,6 +395,15 @@ public final class KafkaTestInfrastructure {
      * Build a standard Camel endpoint URI for integration tests.
      */
     public static String buildEndpointUri(String topic, String groupId, Map<String, String> extraParams) {
+        // The shared cp-kafka broker (Kafka 3.9) has no KIP-848, so the consumer-protocol default
+        // would fall back on every sender start, and its first poll throws the broker's
+        // UnsupportedVersionException. The tests that drive poll() by hand do not expect that, and
+        // none of them is about the group protocol: ConsumerGroupProtocolIT covers the fallback.
+        if (!extraParams.containsKey("groupProtocol")) {
+            Map<String, String> params = new LinkedHashMap<>(extraParams);
+            params.put("groupProtocol", "CLASSIC");
+            extraParams = params;
+        }
         return buildEndpointUri(getBootstrapServers(), topic, groupId, extraParams);
     }
 

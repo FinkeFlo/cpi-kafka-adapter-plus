@@ -26,6 +26,7 @@ import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -211,7 +212,10 @@ public class KeepAlivePollIT {
     }
 
     private CpiKafkaPlusConsumer member(CpiKafkaPlusEndpoint endpoint, String instance) {
-        return AdapterMember.scheduled(endpoint, instance, exchange -> {});
+        // Held on Classic: these tests cover the pending Classic join of #325, while the default is
+        // the consumer protocol. ConsumerGroupProtocolIT covers the keep-alive under the consumer protocol.
+        return AdapterMember.scheduled(endpoint, instance, exchange -> {}, GroupProtocol.CLASSIC,
+                Collections.<String, Object>emptyMap());
     }
 
     private static long committed(Admin admin, String group, TopicPartition partition) throws Exception {

@@ -104,6 +104,8 @@ keeps its group membership between polls. A consumer that does not call `poll()`
 `max.poll.interval.ms` gives its membership up. With static membership, which the adapter uses
 whenever it knows the worker (`CF_INSTANCE_INDEX`, else the host name), it sends no `LeaveGroup`
 but stops sending heartbeats, and the broker removes it after `session.timeout.ms` (30 s).
+Under the consumer group protocol, the default since issue #326, the broker's
+`group.consumer.session.timeout.ms` (default 45 s) takes the place of the 30 seconds.
 
 To leave time for processing, the adapter starts no record, batch
 or retry later than halfway through `max.poll.interval.ms` after a poll and leaves the rest to the
@@ -119,9 +121,25 @@ member's partitions until `session.timeout.ms` (30 s) has passed. A consumer tha
 same `group.instance.id` within that time, for example after a quick redeploy, gets them back
 without a rebalance; otherwise the group rebalances after 30 s and the other members take over.
 
+This describes the classic protocol (**Group Protocol** = *Classic*). Under the consumer group
+protocol, the default since issue #326, the consumer does leave temporarily when it stops, but the
+broker keeps a static member registered until its `group.consumer.session.timeout.ms` (default
+45 s) has passed. A consumer with the same `group.instance.id` takes over at once; otherwise the
+other members get the partitions after about 45 s.
+
 The same `group.instance.id` is also why two integration flows must not share a
 **Consumer Group ID**: see
 [`poll: FencedInstanceIdException`](troubleshooting.md#poll-fencedinstanceidexception).
+
+### Which group protocol does the consumer use, and how do I go back to the classic one?
+
+Since issue #326 the sender uses the consumer group protocol (KIP-848) and falls back to the classic
+protocol once per start if the broker rejects it; the tenant trace says which one each consumer
+build uses (`consumer.groupProtocol.selected`) and why it fell back
+(`consumer.groupProtocol.fallback`). To stay on the classic protocol, set **Group Protocol** to
+*Classic* (metadata version 1.7; *Update Version* from 1.2 to 1.6, channels on 1.0 and 1.1 have to
+be recreated) and redeploy the integration flow. See
+[The consumer group protocol (KIP-848)](troubleshooting.md#the-consumer-group-protocol-kip-848).
 
 ---
 

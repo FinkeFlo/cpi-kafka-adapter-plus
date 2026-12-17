@@ -77,10 +77,6 @@ class AdapterMember extends CpiKafkaPlusConsumer {
         return member;
     }
 
-    static AdapterMember scheduled(CpiKafkaPlusEndpoint endpoint, String instanceId, Processor processor) {
-        return scheduled(endpoint, instanceId, processor, null, Collections.<String, Object>emptyMap());
-    }
-
     @Override
     protected void doStart() throws Exception {
         forcedThisStart = false;
