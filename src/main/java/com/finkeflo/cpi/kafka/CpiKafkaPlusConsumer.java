@@ -154,6 +154,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      */
     private enum ConnStatus { UNKNOWN, OK, ERROR }
     private volatile ConnStatus connStatus = ConnStatus.UNKNOWN;
+    /**
+     * Group protocol of the current start (#326), created in {@link #doStart()}. {@code null}
+     * before the first start counts as {@link GroupProtocol#CLASSIC}.
+     */
+    private GroupProtocolSelector protocolSelector;
 
     private final RecordProcessor.ConsumerCallback consumerCallback = new RecordProcessor.ConsumerCallback() {
         @Override
@@ -253,6 +258,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         stoppedByError = null;
         lastStoppedByErrorReminderMs = 0L;
         lastEmitTimeMs = 0L;
+        protocolSelector = new GroupProtocolSelector(initialGroupProtocol(endpoint));
 
         // Fail-fast: validate shared configuration (Schema Registry, JSON Schema, SASL)
         endpoint.validateConfiguration();
@@ -1513,6 +1519,25 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         return (nowMs - lastEmitTimeMs) >= pollingIntervalMs;
     }
 
+    /**
+     * The group protocol a start begins with (#326). Still {@link GroupProtocol#CLASSIC} for every
+     * endpoint until the consumer protocol is switched on.
+     */
+    static GroupProtocol initialGroupProtocol(CpiKafkaPlusEndpoint endpoint) {
+        return GroupProtocol.CLASSIC;
+    }
+
+    /** The group protocol {@link #buildConsumerProperties()} builds for. Package-private for tests. */
+    GroupProtocol currentGroupProtocol() {
+        GroupProtocolSelector selector = protocolSelector;
+        return selector == null ? GroupProtocol.CLASSIC : selector.current();
+    }
+
+    /** Forces the group protocol without a start. Package-private for tests. */
+    void useGroupProtocolForTest(GroupProtocol protocol) {
+        protocolSelector = new GroupProtocolSelector(protocol);
+    }
+
     Properties buildConsumerProperties() {
         Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, endpoint.getBootstrapServers());
@@ -1553,34 +1578,42 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         }
         props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, maxPollIntervalMs);
 
-        // Group-membership hardening — prevents rebalance storms when the bundle
-        // runs on multiple CPI worker nodes with the same group.id. Typical failure
-        // mode without these settings: N nodes join, only M<=partition-count get a
-        // partition assigned, the remaining N-M are idle standby members. Any
-        // transient disconnect of a standby triggers a full rebalance which, with
-        // the default RangeAssignor, revokes ALL assignments (stop-the-world) —
-        // the active consumer loses its partition, the next poll() reassigns,
-        // offset commit often races with the revoke → lag is not reduced, the
-        // whole cycle repeats (PREPARING_REBALANCE ↔ STABLE flapping).
-        //
-        // CooperativeStickyAssignor switches to incremental cooperative rebalance:
-        // only partitions that actually change ownership are revoked. The active
-        // consumer keeps its partition across most rebalances, so idle members
-        // joining/leaving no longer interrupts active consumption.
-        //
-        // session.timeout.ms = 30 s (relaxed from the previous 10 s hotfix, which
-        // was set very aggressively to expedite zombie-member cleanup but caused
-        // false-positive evictions under load: a single GC pause or saturated
-        // heartbeat thread now takes ~10 s to recover, which exceeds 10 s and
-        // triggers an unnecessary rebalance — see issue #45). 30 s gives enough
-        // headroom for normal worker-node hiccups while still cleaning up real
-        // zombie members from a previous deployment within ~30 s.
-        // heartbeat.interval.ms must remain ≤ session.timeout.ms / 3 so the
-        // client gets at least three heartbeat attempts before being evicted.
-        props.put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG,
-                "org.apache.kafka.clients.consumer.CooperativeStickyAssignor");
-        props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, SESSION_TIMEOUT_MS);       // 30 s
-        props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, SESSION_TIMEOUT_MS / 3); // 10 s (≤ session/3)
+        if (currentGroupProtocol() == GroupProtocol.CONSUMER) {
+            // KIP-848 (#326): the broker assigns partitions and owns the session and heartbeat
+            // timing (group.consumer.* broker configs). The client rejects
+            // partition.assignment.strategy, session.timeout.ms and heartbeat.interval.ms
+            // with a ConfigException under this protocol, so none of them is set.
+            props.put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, GroupProtocol.CONSUMER.configValue());
+        } else {
+            // Group-membership hardening — prevents rebalance storms when the bundle
+            // runs on multiple CPI worker nodes with the same group.id. Typical failure
+            // mode without these settings: N nodes join, only M<=partition-count get a
+            // partition assigned, the remaining N-M are idle standby members. Any
+            // transient disconnect of a standby triggers a full rebalance which, with
+            // the default RangeAssignor, revokes ALL assignments (stop-the-world) —
+            // the active consumer loses its partition, the next poll() reassigns,
+            // offset commit often races with the revoke → lag is not reduced, the
+            // whole cycle repeats (PREPARING_REBALANCE ↔ STABLE flapping).
+            //
+            // CooperativeStickyAssignor switches to incremental cooperative rebalance:
+            // only partitions that actually change ownership are revoked. The active
+            // consumer keeps its partition across most rebalances, so idle members
+            // joining/leaving no longer interrupts active consumption.
+            //
+            // session.timeout.ms = 30 s (relaxed from the previous 10 s hotfix, which
+            // was set very aggressively to expedite zombie-member cleanup but caused
+            // false-positive evictions under load: a single GC pause or saturated
+            // heartbeat thread now takes ~10 s to recover, which exceeds 10 s and
+            // triggers an unnecessary rebalance — see issue #45). 30 s gives enough
+            // headroom for normal worker-node hiccups while still cleaning up real
+            // zombie members from a previous deployment within ~30 s.
+            // heartbeat.interval.ms must remain ≤ session.timeout.ms / 3 so the
+            // client gets at least three heartbeat attempts before being evicted.
+            props.put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG,
+                    "org.apache.kafka.clients.consumer.CooperativeStickyAssignor");
+            props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, SESSION_TIMEOUT_MS);       // 30 s
+            props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, SESSION_TIMEOUT_MS / 3); // 10 s (≤ session/3)
+        }
 
         // Static Membership (KIP-345) -- a stable group.instance.id makes the
         // broker recognize a returning pod within session.timeout.ms WITHOUT
