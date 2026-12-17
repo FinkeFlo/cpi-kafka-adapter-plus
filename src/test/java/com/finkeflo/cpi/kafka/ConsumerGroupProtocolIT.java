@@ -45,6 +45,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.camel.Exchange;
 import org.apache.camel.Processor;
 import org.apache.camel.impl.DefaultCamelContext;
@@ -67,6 +70,7 @@ import org.apache.kafka.common.GroupType;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.AfterClass;
@@ -75,6 +79,8 @@ import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.testcontainers.kafka.KafkaContainer;
+
+import io.confluent.kafka.serializers.KafkaAvroSerializer;
 
 /**
  * The acceptance criteria of the consumer group protocol (KIP-848, issue #326) with the real sender
@@ -871,6 +877,62 @@ public class ConsumerGroupProtocolIT {
     }
 
     /**
+     * STREAMING with a DLQ and Avro through the Schema Registry: a record that cannot be
+     * deserialized (a poison pill between two Avro records) goes to the DLQ as a deserialization
+     * failure, and the consumer goes on past it. The registry runs next to the shared Confluent
+     * broker; the records are on the 4.4 broker.
+     */
+    @Test
+    public void streamingRoutesAnUndeserializableRecordToTheDlqUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        KafkaTestInfrastructure.startKafkaWithSchemaRegistry();
+        String registryUrl = KafkaTestInfrastructure.getSchemaRegistryUrl();
+        String topic = topic("avropoison");
+        String dlqTopic = topic + "-dlq";
+        String group = group("avropoison");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        KafkaTestInfrastructure.createTopic(bootstrap, dlqTopic, 1);
+        Schema schema = new Schema.Parser().parse("{\"type\":\"record\",\"name\":\"Note\","
+                + "\"namespace\":\"com.test\",\"fields\":[{\"name\":\"text\",\"type\":\"string\"}]}");
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("consumptionMode", "STREAMING");
+        params.put("dlqEnabled", "true");
+        params.put("dlqTopic", dlqTopic);
+        params.put("dlqMaxRetries", "0");
+        params.put("schemaRegistryEnabled", "true");
+        params.put("schemaRegistryUrl", registryUrl);
+        params.put("avroOutputFormat", "JSON");
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, params);
+        Deliveries deliveries = new Deliveries();
+        AdapterMember member = streamingMember(endpoint, group + "-m", deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> member.joinedOnce() && describe(admin, group).members().size() == 1);
+            produceAvro(bootstrap, registryUrl, topic, schema, "first");
+            produceBytes(bootstrap, topic, "poison", "not-avro-bytes-junk".getBytes(StandardCharsets.UTF_8));
+            produceAvro(bootstrap, registryUrl, topic, schema, "third");
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 2 && lag(admin, group, topic, 1) == 0);
+            List<ConsumerRecord<String, String>> dlq = readAll(bootstrap, dlqTopic, 1, 30_000L);
+            report("streamingAvroPoisonPill", "deliveries " + deliveries.values() + "; dlq " + dlq.size());
+
+            Assert.assertEquals(deliveries.values().toString(), 2, deliveries.total());
+            Assert.assertTrue(deliveries.values().toString(), deliveries.values().get(0).contains("first"));
+            Assert.assertTrue(deliveries.values().toString(), deliveries.values().get(1).contains("third"));
+            Assert.assertEquals(1, dlq.size());
+            Assert.assertEquals("poison", dlq.get(0).key());
+            Assert.assertEquals("not-avro-bytes-junk", dlq.get(0).value());
+            Assert.assertEquals("DESERIALIZATION", header(dlq.get(0), "CpiKafkaPlusDlqErrorType"));
+            Assert.assertEquals("1", header(dlq.get(0), "CpiKafkaPlusDlqOriginalOffset"));
+            Assert.assertEquals(Long.valueOf(3L), committed(admin, group).get(new TopicPartition(topic, 0)));
+            assertStayedOnTheConsumerProtocol(admin, group, member);
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    /**
      * STREAMING without a DLQ, Error Handling Retry: a record that fails twice holds its partition
      * back (paused, rewound, resumed after the retry delay) and nothing after it is delivered or
      * committed until it succeeds.
@@ -1442,6 +1504,35 @@ public class ConsumerGroupProtocolIT {
     private static String header(ConsumerRecord<String, String> record, String name) {
         Header header = record.headers().lastHeader(name);
         return header == null ? null : new String(header.value(), StandardCharsets.UTF_8);
+    }
+
+    private static void produceAvro(String bootstrap, String registryUrl, String topic, Schema schema,
+            String text) {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, KafkaAvroSerializer.class.getName());
+        props.put("schema.registry.url", registryUrl);
+        props.put("auto.register.schemas", true);
+        GenericRecord record = new GenericData.Record(schema);
+        record.put("text", text);
+        try (KafkaProducer<String, GenericRecord> producer = new KafkaProducer<>(props)) {
+            producer.send(new ProducerRecord<>(topic, 0, text, record)).get();
+        } catch (Exception e) {
+            throw new IllegalStateException("produce failed", e);
+        }
+    }
+
+    private static void produceBytes(String bootstrap, String topic, String key, byte[] value) {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(props)) {
+            producer.send(new ProducerRecord<>(topic, 0, key, value)).get();
+        } catch (Exception e) {
+            throw new IllegalStateException("produce failed", e);
+        }
     }
 
     // ------------------------------------------------------------------------------------------
