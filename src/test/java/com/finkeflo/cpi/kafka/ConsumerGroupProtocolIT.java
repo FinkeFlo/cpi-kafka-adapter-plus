@@ -778,22 +778,40 @@ public class ConsumerGroupProtocolIT {
 
             // Both admin calls have to land between two heartbeats of the member (2 s); otherwise
             // the removed member rejoins first, the group is not empty, and the delete is retried.
+            // Even after both landed, the member's next heartbeat can recreate the group without an
+            // error; then the client is kept, no clientFailed line comes, and the round is repeated.
             List<String> steps = new ArrayList<>();
-            boolean deleted = false;
-            for (int attempt = 1; attempt <= 10 && !deleted; attempt++) {
-                try {
-                    admin.removeMembersFromConsumerGroup(group, new RemoveMembersFromConsumerGroupOptions(
-                            Collections.singletonList(new MemberToRemove(member.instanceId)))).all().get();
-                    admin.deleteConsumerGroups(Collections.singletonList(group)).all().get();
-                    steps.add("attempt " + attempt + ": removed and deleted");
-                    deleted = true;
-                } catch (Exception e) {
-                    steps.add("attempt " + attempt + ": " + e.getCause());
-                    Thread.sleep(500L);
+            boolean failedOver = false;
+            long deletedAt = 0L;
+            for (int round = 1; round <= 5 && !failedOver; round++) {
+                boolean deleted = false;
+                for (int attempt = 1; attempt <= 10 && !deleted; attempt++) {
+                    try {
+                        admin.removeMembersFromConsumerGroup(group, new RemoveMembersFromConsumerGroupOptions(
+                                Collections.singletonList(new MemberToRemove(member.instanceId)))).all().get();
+                        admin.deleteConsumerGroups(Collections.singletonList(group)).all().get();
+                        steps.add("round " + round + " attempt " + attempt + ": removed and deleted");
+                        deleted = true;
+                        deletedAt = System.currentTimeMillis();
+                    } catch (Exception e) {
+                        steps.add("round " + round + " attempt " + attempt + ": " + e.getCause());
+                        Thread.sleep(500L);
+                    }
+                }
+                Assert.assertTrue("removeMembers + deleteConsumerGroups succeeded: " + steps, deleted);
+                await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(250))
+                        .until(() -> !lines(group, "consumer.groupProtocol.clientFailed").isEmpty()
+                                || recreatedByTheSameClient(admin, group, member, first));
+                if (lines(group, "consumer.groupProtocol.clientFailed").isEmpty()) {
+                    // Give an error that comes with the recreated group one more heartbeat to arrive.
+                    Thread.sleep(3_000L);
+                }
+                failedOver = !lines(group, "consumer.groupProtocol.clientFailed").isEmpty();
+                if (!failedOver) {
+                    steps.add("round " + round + ": the member recreated the group without an error");
                 }
             }
-            Assert.assertTrue("removeMembers + deleteConsumerGroups succeeded: " + steps, deleted);
-            long deletedAt = System.currentTimeMillis();
+            Assert.assertTrue("a delete ended the client: " + steps, failedOver);
 
             // The rebuilt client joins a new group and owns the partition again. Until it does, the
             // group does not exist and describing it fails.
@@ -813,6 +831,8 @@ public class ConsumerGroupProtocolIT {
             Assert.assertTrue(failed.get(0), failed.get(0).contains(
                     "exception=org.apache.kafka.common.errors.GroupIdNotFoundException"));
             Assert.assertTrue(failed.get(0), failed.get(0).contains("Consumer group " + group + " not found."));
+            Assert.assertTrue("the first rebuild is immediate: " + failed.get(0),
+                    failed.get(0).contains("attempt=1 nextRebuildInMs=0 "));
             Assert.assertNotSame("the client was rebuilt", first, member.client());
             Assert.assertEquals(List.of("consumer", "consumer"), selected(group, member.instanceId));
             Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
@@ -1404,6 +1424,19 @@ public class ConsumerGroupProtocolIT {
         props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         props.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 30_000);
         return Admin.create(props);
+    }
+
+    /** The group exists again with a member, and the member still runs its first client. */
+    private static boolean recreatedByTheSameClient(Admin admin, String group, AdapterMember member,
+            KafkaConsumer<byte[], byte[]> first) {
+        if (member.client() != first) {
+            return false;
+        }
+        try {
+            return !describe(admin, group).members().isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static ConsumerGroupDescription describe(Admin admin, String group) throws Exception {
