@@ -22,6 +22,7 @@ package com.finkeflo.cpi.kafka;
 
 import static org.awaitility.Awaitility.await;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -103,6 +104,9 @@ public class KeepAlivePollIT {
             await().atMost(Duration.ofSeconds(15))
                     .pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        // Each tick is made an emit: one fetch need not return both records, and
+                        // an emit with an assignment restarts the 3600 s interval.
+                        forceNextEmit(consumer1);
                         pollMethod.invoke(consumer1);
                         return captured1.size() >= 2;
                     });
@@ -136,6 +140,7 @@ public class KeepAlivePollIT {
             await().atMost(Duration.ofSeconds(15))
                     .pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        forceNextEmit(consumer2);
                         pollMethod.invoke(consumer2);
                         return captured2.size() >= 2;
                     });
@@ -245,5 +250,12 @@ public class KeepAlivePollIT {
             }
         };
         return new CpiKafkaPlusConsumer(endpoint, capturingProcessor);
+    }
+
+    /** Makes the next tick an emit cycle, as if the polling interval had passed. */
+    private static void forceNextEmit(CpiKafkaPlusConsumer consumer) throws Exception {
+        Field lastEmit = CpiKafkaPlusConsumer.class.getDeclaredField("lastEmitTimeMs");
+        lastEmit.setAccessible(true);
+        lastEmit.setLong(consumer, 0L);
     }
 }
