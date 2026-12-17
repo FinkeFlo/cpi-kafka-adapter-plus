@@ -1101,7 +1101,9 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      * The broker cannot take this consumer under {@link GroupProtocol#CONSUMER} (#326): switches to
      * {@link GroupProtocol#CLASSIC} for the rest of this start and closes the client, so that the
      * next tick rebuilds it with the Classic properties. No cooldown: nothing on the broker side has
-     * to expire first.
+     * to expire first. On a broker without KIP-848 this happens with every start, so it is no
+     * failure: the fallback line is all it logs, and it reports no connection error; the first
+     * successful Classic poll reports the connection.
      *
      * @return {@code false} if the protocol had already fallen back, so the failure takes the path
      *         of any other failure
@@ -1123,7 +1125,6 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
                 .with("reason", reason)
                 .with("exception", cause.getClass().getName())
                 .with("message", cause.getMessage()));
-        reportConnectionError(failure);
         initialized = false;
         closeConsumerQuietly();
         consecutivePollFailures = 0;
@@ -1315,23 +1316,30 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             maybeReconnectAfterPollFailure();
             throw rde;
         } catch (Throwable t) {
-            LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: FAILED topic='{}' group='{}' exClass={} exMsg='{}'"
-                            + " causeClass={} causeMsg='{}' topStack={}",
-                    endpoint.getEffectiveTopic(), endpoint.getGroupId(),
-                    t.getClass().getName(), t.getMessage(),
-                    t.getCause() != null ? t.getCause().getClass().getName() : "null",
-                    t.getCause() != null ? t.getCause().getMessage() : "null",
-                    describeTopStack(t, 6));
-            if (!handleClassifiedPollFailure(t)) {
-                // A client without TLS against a TLS-only listener never gets far enough to see a
-                // handshake error — the broker just drops it, so the poll only ever times out. Name
-                // the most likely cause instead of leaving the operator with a bare timeout.
-                String hint = KafkaErrorHelper.tlsMismatchHint(endpoint.getSecurityProtocol());
-                if (hint != null) {
-                    LOG.warn("[CPI-KAFKA-PLUS-DIAG] poll: {}", hint);
+            // Classified before anything is logged: a fallback to Classic is expected on every start
+            // against a broker without KIP-848 and logs only its own line (#326).
+            PollFailureClassifier.Kind kind = classifyPollFailure(t);
+            if (kind != PollFailureClassifier.Kind.PROTOCOL_UNSUPPORTED || !handleProtocolFallback(t)) {
+                LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: FAILED topic='{}' group='{}' exClass={} exMsg='{}'"
+                                + " causeClass={} causeMsg='{}' topStack={}",
+                        endpoint.getEffectiveTopic(), endpoint.getGroupId(),
+                        t.getClass().getName(), t.getMessage(),
+                        t.getCause() != null ? t.getCause().getClass().getName() : "null",
+                        t.getCause() != null ? t.getCause().getMessage() : "null",
+                        describeTopStack(t, 6));
+                // A fallback that did not happen leaves a failure like any other.
+                if (kind == PollFailureClassifier.Kind.PROTOCOL_UNSUPPORTED
+                        || !handleClassifiedPollFailure(t, kind)) {
+                    // A client without TLS against a TLS-only listener never gets far enough to see a
+                    // handshake error — the broker just drops it, so the poll only ever times out. Name
+                    // the most likely cause instead of leaving the operator with a bare timeout.
+                    String hint = KafkaErrorHelper.tlsMismatchHint(endpoint.getSecurityProtocol());
+                    if (hint != null) {
+                        LOG.warn("[CPI-KAFKA-PLUS-DIAG] poll: {}", hint);
+                    }
+                    reportConnectionError(t);
+                    maybeReconnectAfterPollFailure();
                 }
-                reportConnectionError(t);
-                maybeReconnectAfterPollFailure();
             }
             if (t instanceof Exception) {
                 throw (Exception) t;

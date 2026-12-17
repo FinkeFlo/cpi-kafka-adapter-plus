@@ -503,13 +503,13 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
     `group.consumer.migration.policy` is `disabled` or `downgrade`.
 
   On such a broker every start of the channel, on every node, shows the same sequence:
-  `consumer.groupProtocol.selected` with `groupProtocol=consumer`, a `poll: FAILED` line at ERROR
-  whose `exClass` names the same exception, this `consumer.groupProtocol.fallback` line, and on
-  the next tick `consumer.groupProtocol.selected` with `groupProtocol=classic`. The channel also
-  reports a connection error, which clears with the next successful poll (`connection: OK`). Both
-  are expected. The next start (redeploy, worker restart) tries the consumer protocol again and
-  falls back again. Set **Group Protocol** to *Classic* to skip the attempt, the failed poll and
-  the connection error.
+  `consumer.groupProtocol.selected` with `groupProtocol=consumer`, this `consumer.groupProtocol.fallback`
+  line, and on the next tick `consumer.groupProtocol.selected` with `groupProtocol=classic`. The
+  fallback writes no `poll: FAILED` line and reports no connection error: the channel's connection
+  status in the CPI monitor turns OK with the first successful poll on the classic protocol. Only
+  the Kafka client itself logs the refused heartbeat and its fatal state at ERROR, under its own
+  `org.apache.kafka.clients.consumer.internals` loggers. This is expected. The next start (redeploy, worker restart) tries the consumer protocol again and falls
+  back again. Set **Group Protocol** to *Classic* to skip the attempt.
 - `consumer.groupProtocol.clientFailed`: under the consumer protocol, the broker answered the
   group heartbeat with an error the client cannot recover from, for example
   `GroupIdNotFoundException` "Consumer group <g> not found." after the group was deleted,

@@ -781,7 +781,10 @@ public class ConsumerPollFailureTest {
         Assert.assertTrue(text, cooldownMs >= 40_000L && cooldownMs < 50_000L);
     }
 
-    /** Fell back: closed for a prompt rebuild, reported, no cooldown and nothing counted. */
+    /**
+     * Fell back: closed for a prompt rebuild, no cooldown and nothing counted. Expected on every start
+     * against such a broker, so neither a failed poll line nor a connection error.
+     */
     private static void assertFellBack(Tick tick) throws Exception {
         assertNoOtherBranch(tick);
         Assert.assertEquals(Boolean.FALSE, tick.field("stoppedByErrorPolicy"));
@@ -790,7 +793,8 @@ public class ConsumerPollFailureTest {
         Assert.assertEquals(0L, tick.field("firstPollFailureMs"));
         Assert.assertEquals(0L, tick.field("fencedCooldownUntilMs"));
         Assert.assertEquals(0, tick.field("fencedBackoffAttempt"));
-        assertPublishedOnce(tick, tick.failure);
+        Assert.assertEquals(Collections.emptyList(), tick.tracing.published);
+        assertNotLogged(tick, "poll: FAILED");
     }
 
     /** The broker ended the client: closed for a rebuild on the next tick, reported, nothing counted. */

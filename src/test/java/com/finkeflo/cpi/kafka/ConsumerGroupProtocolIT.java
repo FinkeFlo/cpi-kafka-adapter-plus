@@ -211,6 +211,7 @@ public class ConsumerGroupProtocolIT {
                     "reason='the cluster does not support the consumer group protocol (KIP-848)' "
                     + "exception=org.apache.kafka.common.errors.UnsupportedVersionException"));
             Assert.assertEquals(List.of("consumer", "classic"), selected(group, member.instanceId));
+            Assert.assertEquals("a fallback is no failed poll", Collections.emptyList(), lines(group, "poll: FAILED"));
             Assert.assertEquals(5, deliveries.total());
             Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
             Assert.assertEquals(GroupType.CLASSIC, describe(admin, group).type());
@@ -322,6 +323,7 @@ public class ConsumerGroupProtocolIT {
             Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains("online upgrade is disabled"));
             Assert.assertEquals(GroupProtocol.CLASSIC, consumer.currentGroupProtocol());
             Assert.assertEquals(List.of("consumer", "classic"), selected(group, consumer.instanceId));
+            Assert.assertEquals("a fallback is no failed poll", Collections.emptyList(), lines(group, "poll: FAILED"));
             // The member that was already assigned: one client for the whole test, no fallback.
             Assert.assertEquals(List.of("classic"), selected(group, classic.instanceId));
             Assert.assertEquals(GroupType.CLASSIC, joined.type());
