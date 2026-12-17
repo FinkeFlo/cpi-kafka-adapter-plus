@@ -26,10 +26,14 @@ import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.GroupAuthorizationException;
+import org.apache.kafka.common.errors.GroupIdNotFoundException;
+import org.apache.kafka.common.errors.InconsistentGroupProtocolException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.SslAuthenticationException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
+import org.apache.kafka.common.errors.UnreleasedInstanceIdException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -119,6 +123,120 @@ public class PollFailureClassifierTest {
     public void aFencedInstanceWinsOverAGoneClassSpace() {
         assertKind(Kind.FENCED, new FencedInstanceIdException("fenced", new ClassNotFoundException(WIRING_GONE)));
         assertKind(Kind.FENCED, new ClassNotFoundException(WIRING_GONE, new FencedInstanceIdException("fenced")));
+    }
+
+    // --- classify under a group protocol (#326): the one-time Classic fallback and its neighbours ---
+
+    /** The broker messages of the GroupIdNotFoundException, observed identically on Kafka 4.0 and 4.4. */
+    private static final String UPGRADE_DISABLED =
+            "Cannot upgrade classic group g to consumer group because online upgrade is disabled.";
+    private static final String NOT_A_CONSUMER_GROUP = "Group g is not a consumer group.";
+    private static final String GROUP_NOT_FOUND = "Consumer group g not found.";
+
+    @Test
+    public void unsupportedVersionUnderConsumerIsProtocolUnsupported() {
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new KafkaException(new UnsupportedVersionException(
+                "The cluster does not support the new CONSUMER group protocol. Set group.protocol=classic on "
+                        + "the consumer configs to revert to the CLASSIC protocol until the cluster is upgraded.")),
+                GroupProtocol.CONSUMER, false);
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new UnsupportedVersionException("no cause"),
+                GroupProtocol.CONSUMER, true);
+    }
+
+    @Test
+    public void unsupportedVersionWithoutStandardMessageFallsBack() {
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new UnsupportedVersionException("ConsumerGroupHeartbeat not supported"),
+                GroupProtocol.CONSUMER, false);
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new UnsupportedVersionException((String) null),
+                GroupProtocol.CONSUMER, false);
+    }
+
+    @Test
+    public void unsupportedVersionUnderClassicIsOther() {
+        assertKind(Kind.OTHER, new UnsupportedVersionException("not supported"), GroupProtocol.CLASSIC, false);
+        // The two-argument classify is Classic after the first join.
+        assertKind(Kind.OTHER, new UnsupportedVersionException("not supported"));
+    }
+
+    @Test
+    public void authFailureWinsOverUnsupportedVersion() {
+        assertKind(Kind.NON_RETRYABLE, new SaslAuthenticationException("bad credentials",
+                new UnsupportedVersionException("not supported")), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.NON_RETRYABLE, new UnsupportedVersionException("not supported",
+                new SaslAuthenticationException("bad credentials")), GroupProtocol.CONSUMER, false);
+    }
+
+    @Test
+    public void upgradeDisabledBeforeFirstJoinFallsBack() {
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new GroupIdNotFoundException(UPGRADE_DISABLED),
+                GroupProtocol.CONSUMER, false);
+        assertKind(Kind.PROTOCOL_UNSUPPORTED, new KafkaException("wrapped",
+                new GroupIdNotFoundException(UPGRADE_DISABLED.toUpperCase(java.util.Locale.ROOT))),
+                GroupProtocol.CONSUMER, false);
+    }
+
+    @Test
+    public void upgradeDisabledAfterJoinIsNotAFallback() {
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(UPGRADE_DISABLED), GroupProtocol.CONSUMER, true);
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(UPGRADE_DISABLED), GroupProtocol.CLASSIC, false);
+    }
+
+    @Test
+    public void groupNotFoundIsOtherEvenBeforeFirstJoin() {
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(GROUP_NOT_FOUND), GroupProtocol.CONSUMER, true);
+    }
+
+    @Test
+    public void groupIdNotFoundWithNullMessageIsOther() {
+        assertKind(Kind.OTHER, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.OTHER, new GroupIdNotFoundException((String) null), GroupProtocol.CONSUMER, true);
+    }
+
+    @Test
+    public void notAConsumerGroupIsFenced() {
+        assertKind(Kind.FENCED, new GroupIdNotFoundException(NOT_A_CONSUMER_GROUP), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.FENCED, new GroupIdNotFoundException(NOT_A_CONSUMER_GROUP), GroupProtocol.CONSUMER, true);
+        assertKind(Kind.OTHER, new GroupIdNotFoundException(NOT_A_CONSUMER_GROUP), GroupProtocol.CLASSIC, true);
+    }
+
+    @Test
+    public void unreleasedInstanceIdIsFenced() {
+        UnreleasedInstanceIdException failure = new UnreleasedInstanceIdException("Static member m with instance "
+                + "id g-0 cannot join the group because the instance id is owned by n member.");
+        assertKind(Kind.FENCED, failure, GroupProtocol.CONSUMER, true);
+        assertKind(Kind.FENCED, new KafkaException("wrapped", failure), GroupProtocol.CONSUMER, false);
+        assertKind(Kind.FENCED, failure);
+    }
+
+    @Test
+    public void networkAndGroupAuthorizationNeverFallBack() {
+        for (boolean joinedOnce : new boolean[] {false, true}) {
+            assertKind(Kind.OTHER, new TimeoutException("broker timeout"), GroupProtocol.CONSUMER, joinedOnce);
+            assertKind(Kind.NON_RETRYABLE, new GroupAuthorizationException("not authorized"),
+                    GroupProtocol.CONSUMER, joinedOnce);
+            assertKind(Kind.OTHER, new InconsistentGroupProtocolException("incompatible protocols"),
+                    GroupProtocol.CONSUMER, joinedOnce);
+        }
+    }
+
+    @Test
+    public void theFencedCauseIsTheMatchingLink() {
+        UnreleasedInstanceIdException unreleased = new UnreleasedInstanceIdException("owned");
+        Assert.assertSame(unreleased, PollFailureClassifier.findFencedCause(
+                new KafkaException("wrapped", unreleased), GroupProtocol.CLASSIC));
+        GroupIdNotFoundException notConsumer = new GroupIdNotFoundException(NOT_A_CONSUMER_GROUP);
+        Assert.assertSame(notConsumer, PollFailureClassifier.findFencedCause(notConsumer, GroupProtocol.CONSUMER));
+        Assert.assertNull(PollFailureClassifier.findFencedCause(notConsumer, GroupProtocol.CLASSIC));
+    }
+
+    @Test
+    public void inconsistentGroupProtocolIsDetectedInTheChain() {
+        Assert.assertTrue(PollFailureClassifier.isInconsistentGroupProtocolFailure(new KafkaException("wrapped",
+                new InconsistentGroupProtocolException("incompatible protocols"))));
+        Assert.assertFalse(PollFailureClassifier.isInconsistentGroupProtocolFailure(
+                new TimeoutException("broker timeout")));
+        Assert.assertFalse(PollFailureClassifier.isInconsistentGroupProtocolFailure(null));
     }
 
     // --- the cause the consumer's policy error names ---
@@ -242,6 +360,11 @@ public class PollFailureClassifierTest {
 
     private static void assertKind(Kind expected, Throwable failure) {
         Assert.assertEquals(String.valueOf(failure), expected, PollFailureClassifier.classify(failure, ROUTE));
+    }
+
+    private static void assertKind(Kind expected, Throwable failure, GroupProtocol protocol, boolean joinedOnce) {
+        Assert.assertEquals(failure + " under " + protocol + " joinedOnce=" + joinedOnce, expected,
+                PollFailureClassifier.classify(failure, ROUTE, protocol, joinedOnce));
     }
 
     /** Reports itself as its own cause; a walk along the cause chain has to stop there. */

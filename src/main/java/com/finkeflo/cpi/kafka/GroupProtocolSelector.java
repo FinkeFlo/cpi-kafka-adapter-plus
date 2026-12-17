@@ -28,7 +28,8 @@ package com.finkeflo.cpi.kafka;
  */
 final class GroupProtocolSelector {
 
-    // Volatile: written by the poll thread, read by tests and diagnostics on other threads.
+    // Volatile: written by the poll thread under the lock of fallBack, read without it by tests and
+    // diagnostics on other threads.
     private volatile GroupProtocol current;
     private volatile String fallbackReason;
 
@@ -45,9 +46,12 @@ final class GroupProtocolSelector {
      * {@link GroupProtocol#CONSUMER}.
      *
      * @param reason why the consumer protocol cannot be used, kept for {@link #fallbackReason()}
+     * Synchronized, so that the check and the switch are one step: of two concurrent callers only
+     * one switches, independent of which thread calls.
+     *
      * @return {@code true} if this call switched the protocol, {@code false} if it already was Classic
      */
-    boolean fallBack(String reason) {
+    synchronized boolean fallBack(String reason) {
         if (current != GroupProtocol.CONSUMER) {
             return false;
         }

@@ -20,11 +20,17 @@
  */
 package com.finkeflo.cpi.kafka;
 
+import java.util.Locale;
+
 import javax.net.ssl.SSLHandshakeException;
 
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.AuthorizationException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
+import org.apache.kafka.common.errors.GroupIdNotFoundException;
+import org.apache.kafka.common.errors.InconsistentGroupProtocolException;
+import org.apache.kafka.common.errors.UnreleasedInstanceIdException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 
 /**
  * Sorts a failed poll of the sender's Kafka consumer ({@link CpiKafkaPlusConsumer}) into the
@@ -39,6 +45,11 @@ final class PollFailureClassifier {
     enum Kind {
         /** Rejected credentials, permissions or certificates: polling stops until a redeploy. */
         NON_RETRYABLE,
+        /**
+         * The broker cannot take this consumer under {@link GroupProtocol#CONSUMER} (KIP-848, #326):
+         * the consumer falls back to {@link GroupProtocol#CLASSIC}, once per start.
+         */
+        PROTOCOL_UNSUPPORTED,
         /** Another member holds this consumer's static {@code group.instance.id}: polling cools down. */
         FENCED,
         /** An adapter update replaced the class space of the route (issue #148): polling stops. */
@@ -47,24 +58,50 @@ final class PollFailureClassifier {
         OTHER
     }
 
+    /*
+     * Messages of the GroupIdNotFoundException the broker answers a consumer-protocol heartbeat with.
+     * Kafka 4.0 and 4.4 send them identically (#326, findings of Task 1). The class alone does not
+     * tell them apart: a third message, "Consumer group <g> not found.", means the group was deleted.
+     */
+    /** "Cannot upgrade classic group <g> to consumer group because online upgrade is disabled." */
+    private static final String ONLINE_UPGRADE_DISABLED = "online upgrade is disabled";
+    /**
+     * "Group <g> is not a consumer group.": a still running Classic incarnation with the same
+     * static id took the group back from this consumer-protocol member.
+     */
+    private static final String NOT_A_CONSUMER_GROUP = "is not a consumer group";
+
     private PollFailureClassifier() {
     }
 
     /**
-     * The kind of a failed poll: {@link Kind#NON_RETRYABLE}, then {@link Kind#FENCED}, then
-     * {@link Kind#CLASS_SPACE_GONE} are checked, and the first match wins. A failure whose cause
-     * chain holds both rejected credentials and a fenced member is therefore
-     * {@link Kind#NON_RETRYABLE}.
+     * The kind of a failed poll of a Classic consumer that has joined its group; see
+     * {@link #classify(Throwable, Class, GroupProtocol, boolean)}.
+     */
+    static Kind classify(Throwable failure, Class<?> routeClass) {
+        return classify(failure, routeClass, GroupProtocol.CLASSIC, true);
+    }
+
+    /**
+     * The kind of a failed poll: {@link Kind#NON_RETRYABLE}, then {@link Kind#PROTOCOL_UNSUPPORTED},
+     * then {@link Kind#FENCED}, then {@link Kind#CLASS_SPACE_GONE} are checked, and the first match
+     * wins. A failure whose cause chain holds both rejected credentials and a fenced member is
+     * therefore {@link Kind#NON_RETRYABLE}.
      *
      * @param routeClass a class of the running route; its loader tells whether an adapter update
      *                   has replaced the route's bundle revision
      *                   (see {@link ClassSpaceFaults#isOnStaleClassSpace})
+     * @param protocol   the group protocol the failed client was built with
+     * @param joinedOnce whether the failed client has joined its group at least once
      */
-    static Kind classify(Throwable failure, Class<?> routeClass) {
+    static Kind classify(Throwable failure, Class<?> routeClass, GroupProtocol protocol, boolean joinedOnce) {
         if (isNonRetryablePollFailure(failure)) {
             return Kind.NON_RETRYABLE;
         }
-        if (isFencedInstanceIdFailure(failure)) {
+        if (findProtocolUnsupportedCause(failure, protocol, joinedOnce) != null) {
+            return Kind.PROTOCOL_UNSUPPORTED;
+        }
+        if (findFencedCause(failure, protocol) != null) {
             return Kind.FENCED;
         }
         if (isClassSpaceGoneFailure(failure, routeClass)) {
@@ -107,6 +144,67 @@ final class PollFailureClassifier {
             }
         }
         return null;
+    }
+
+    /**
+     * The first link of the cause chain that shows the broker cannot take this consumer under
+     * {@link GroupProtocol#CONSUMER}, or {@code null}. Only under that protocol: an
+     * {@link UnsupportedVersionException} with any message (the cluster lacks KIP-848, or the
+     * client found the API missing), or, before the first join, a {@link GroupIdNotFoundException}
+     * saying the broker does not upgrade the existing Classic group online.
+     */
+    static Throwable findProtocolUnsupportedCause(Throwable failure, GroupProtocol protocol, boolean joinedOnce) {
+        if (protocol != GroupProtocol.CONSUMER) {
+            return null;
+        }
+        for (Throwable current : CauseChain.of(failure)) {
+            if (current instanceof UnsupportedVersionException) {
+                return current;
+            }
+            if (!joinedOnce && current instanceof GroupIdNotFoundException
+                    && messageContains(current, ONLINE_UPGRADE_DISABLED)) {
+                return current;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The first link of the cause chain that shows another member holding this consumer's static
+     * {@code group.instance.id}, or {@code null}: a {@link FencedInstanceIdException} or
+     * {@link UnreleasedInstanceIdException} under either protocol, and under
+     * {@link GroupProtocol#CONSUMER} also a {@link GroupIdNotFoundException} saying the group is no
+     * consumer group (a Classic incarnation with the same static id took it back).
+     */
+    static Throwable findFencedCause(Throwable failure, GroupProtocol protocol) {
+        for (Throwable current : CauseChain.of(failure)) {
+            if (current instanceof FencedInstanceIdException || current instanceof UnreleasedInstanceIdException) {
+                return current;
+            }
+            if (protocol == GroupProtocol.CONSUMER && current instanceof GroupIdNotFoundException
+                    && messageContains(current, NOT_A_CONSUMER_GROUP)) {
+                return current;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Detects an {@link InconsistentGroupProtocolException} anywhere in the cause chain: the group
+     * refuses a member whose protocol differs from the group's.
+     */
+    static boolean isInconsistentGroupProtocolFailure(Throwable failure) {
+        for (Throwable current : CauseChain.of(failure)) {
+            if (current instanceof InconsistentGroupProtocolException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean messageContains(Throwable t, String text) {
+        String message = t.getMessage();
+        return message != null && message.toLowerCase(Locale.ROOT).contains(text);
     }
 
     /**

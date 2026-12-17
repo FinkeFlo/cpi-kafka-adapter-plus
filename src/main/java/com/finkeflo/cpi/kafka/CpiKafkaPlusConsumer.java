@@ -40,6 +40,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
 import org.apache.kafka.common.errors.RecordDeserializationException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
@@ -62,6 +63,11 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      */
     private static final long FENCED_COOLDOWN_BASE_MS = 40_000L;
     /**
+     * Base cooldown of the same conflict under {@link GroupProtocol#CONSUMER}: there the broker owns
+     * the session, and its default {@code group.consumer.session.timeout.ms} is 45s; plus 5s margin.
+     */
+    private static final long CONSUMER_FENCED_COOLDOWN_BASE_MS = 50_000L;
+    /**
      * Upper bound for the exponential backoff below, in case the conflicting member never goes
      * away (e.g. two long-lived deployments racing for the same instance id). Capped at 2 minutes
      * instead of, say, 5: every fencing incident observed in production so far self-healed after a
@@ -71,6 +77,8 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private static final long FENCED_COOLDOWN_MAX_MS = 120_000L;
     /** Randomised +/- spread added to the cooldown so multiple fenced consumers on the same node don't retry in lockstep. */
     private static final long FENCED_COOLDOWN_JITTER_MS = 10_000L;
+    /** Minimum gap between two {@code consumer.groupProtocol.stranded} lines. */
+    private static final long STRANDED_LOG_INTERVAL_MS = 300_000L;
     static final int SESSION_TIMEOUT_MS = 30_000;
     // A pending Classic join needs another poll well within the session timeout (#325).
     private static final long KEEP_ALIVE_INTERVAL_SECONDS = SESSION_TIMEOUT_MS / 3 / 1000L;
@@ -156,9 +164,18 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private volatile ConnStatus connStatus = ConnStatus.UNKNOWN;
     /**
      * Group protocol of the current start (#326), created in {@link #doStart()}. {@code null}
-     * before the first start counts as {@link GroupProtocol#CLASSIC}.
+     * before the first start counts as {@link GroupProtocol#CLASSIC}. Volatile: replaced on the
+     * start thread, read by the poll thread.
      */
-    private GroupProtocolSelector protocolSelector;
+    private volatile GroupProtocolSelector protocolSelector;
+    /**
+     * Whether the current client has joined its group, with or without partitions. Reset by
+     * {@link #createKafkaConsumer()}, set by the assignment callback; only a client that never
+     * joined may fall back on a refused online upgrade (#326).
+     */
+    private volatile boolean joinedOnce;
+    /** When {@code consumer.groupProtocol.stranded} was last logged. 0 = not yet logged. */
+    private long lastStrandedLogMs = 0L;
 
     private final RecordProcessor.ConsumerCallback consumerCallback = new RecordProcessor.ConsumerCallback() {
         @Override
@@ -259,6 +276,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         lastStoppedByErrorReminderMs = 0L;
         lastEmitTimeMs = 0L;
         protocolSelector = new GroupProtocolSelector(initialGroupProtocol(endpoint));
+        lastStrandedLogMs = 0L;
 
         // Fail-fast: validate shared configuration (Schema Registry, JSON Schema, SASL)
         endpoint.validateConfiguration();
@@ -463,6 +481,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
     /** @return true if the KafkaConsumer was created and subscribed successfully */
     private boolean createKafkaConsumer() {
+        joinedOnce = false;
         try {
             // Same node-killing failure mode as on the producer side: a plaintext protocol against
             // a TLS-only broker makes Kafka allocate the broker's TLS alert as a 352 MB frame.
@@ -471,6 +490,13 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             Properties props = buildConsumerProperties();
             LOG.debug("[CPI-KAFKA-PLUS-DIAG] ensureInitialized: consumer properties built, security={}, sasl={}, credentialAlias='{}'",
                     endpoint.getSecurityProtocol(), endpoint.getSaslMechanism(), endpoint.getCredentialAlias());
+            if (!initFailureLogSuppressed) {
+                String groupInstanceId = props.getProperty(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG);
+                AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.selected")
+                        .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                        .with("groupProtocol", currentGroupProtocol().configValue())
+                        .with("groupInstanceId", groupInstanceId != null ? groupInstanceId : "none"));
+            }
             kafkaConsumer = BundleBackedClassLoader.withBundleClassLoader(getClass(),
                     () -> new KafkaConsumer<>(props,
                             new ByteArrayDeserializer(), new ByteArrayDeserializer()));
@@ -484,26 +510,7 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             //       is never left behind the processed position (phantom lag, Issue #49). The
             //       hook reads recordProcessor lazily — it is only invoked during poll(), by
             //       which time recordProcessor is initialized.
-            RebalanceLogger.RebalanceCommitHook commitHook = new RebalanceLogger.RebalanceCommitHook() {
-                @Override
-                public void onRevoked(java.util.Collection<TopicPartition> partitions) {
-                    forgetBackoff(partitions);
-                    if (recordProcessor != null && kafkaConsumer != null) {
-                        recordProcessor.commitOnRevoke(
-                                offsets -> kafkaConsumer.commitSync(
-                                        offsets, RecordProcessor.REVOKE_COMMIT_TIMEOUT),
-                                partitions);
-                    }
-                }
-
-                @Override
-                public void onLost(java.util.Collection<TopicPartition> partitions) {
-                    forgetBackoff(partitions);
-                    if (recordProcessor != null) {
-                        recordProcessor.dropLost(partitions);
-                    }
-                }
-            };
+            RebalanceLogger.RebalanceCommitHook commitHook = rebalanceCommitHook();
             RebalanceLogger rebalanceListener = new RebalanceLogger(
                     endpoint.getGroupId(), endpoint.getEffectiveTopic(), commitHook);
             kafkaConsumer.subscribe(topics, rebalanceListener);
@@ -517,6 +524,39 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             closeConsumerQuietly();
             return false;
         }
+    }
+
+    /**
+     * The rebalance hook of {@link #createKafkaConsumer()}: commits or drops pending offsets on a
+     * revoke or loss, and records that the client joined its group on an assignment, also an empty
+     * one. Package-private for tests.
+     */
+    RebalanceLogger.RebalanceCommitHook rebalanceCommitHook() {
+        return new RebalanceLogger.RebalanceCommitHook() {
+            @Override
+            public void onRevoked(java.util.Collection<TopicPartition> partitions) {
+                forgetBackoff(partitions);
+                if (recordProcessor != null && kafkaConsumer != null) {
+                    recordProcessor.commitOnRevoke(
+                            offsets -> kafkaConsumer.commitSync(
+                                    offsets, RecordProcessor.REVOKE_COMMIT_TIMEOUT),
+                            partitions);
+                }
+            }
+
+            @Override
+            public void onLost(java.util.Collection<TopicPartition> partitions) {
+                forgetBackoff(partitions);
+                if (recordProcessor != null) {
+                    recordProcessor.dropLost(partitions);
+                }
+            }
+
+            @Override
+            public void onAssigned(java.util.Collection<TopicPartition> partitions) {
+                joinedOnce = true;
+            }
+        };
     }
 
     /** @return true if all helpers (Avro, JSON Schema, DLQ) were created successfully */
@@ -1019,10 +1059,12 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      *         own way
      */
     private boolean handleClassifiedPollFailure(Throwable failure) {
-        switch (PollFailureClassifier.classify(failure, getClass())) {
+        switch (PollFailureClassifier.classify(failure, getClass(), currentGroupProtocol(), joinedOnce)) {
             case NON_RETRYABLE:
                 handleNonRetryablePollFailure(failure);
                 return true;
+            case PROTOCOL_UNSUPPORTED:
+                return handleProtocolFallback(failure);
             case FENCED:
                 handleFencedInstanceIdFailure(failure);
                 return true;
@@ -1030,8 +1072,68 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
                 handleBundleWiringInvalidFailure(failure);
                 return true;
             default:
+                logStrandedIfDue(failure);
                 return false;
         }
+    }
+
+    /**
+     * The broker cannot take this consumer under {@link GroupProtocol#CONSUMER} (#326): switches to
+     * {@link GroupProtocol#CLASSIC} for the rest of this start and closes the client, so that the
+     * next tick rebuilds it with the Classic properties. No cooldown: nothing on the broker side has
+     * to expire first.
+     *
+     * @return {@code false} if the protocol had already fallen back, so the failure takes the path
+     *         of any other failure
+     */
+    private boolean handleProtocolFallback(Throwable failure) {
+        GroupProtocolSelector selector = protocolSelector;
+        Throwable cause = PollFailureClassifier.findProtocolUnsupportedCause(failure, GroupProtocol.CONSUMER, false);
+        if (cause == null) {
+            cause = failure;
+        }
+        String reason = cause instanceof UnsupportedVersionException
+                ? "the cluster does not support the consumer group protocol (KIP-848)"
+                : "the broker does not upgrade the classic group to the consumer group protocol";
+        if (selector == null || !selector.fallBack(reason)) {
+            return false;
+        }
+        AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.fallback")
+                .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                .with("reason", reason)
+                .with("exception", cause.getClass().getName())
+                .with("message", cause.getMessage()));
+        reportConnectionError(failure);
+        initialized = false;
+        closeConsumerQuietly();
+        consecutivePollFailures = 0;
+        firstPollFailureMs = 0L;
+        return true;
+    }
+
+    /**
+     * After a fallback the Classic member can be refused by a group that consumer-protocol members
+     * still hold (a broker with {@code group.consumer.migration.policy} {@code disabled}). There is
+     * no second switch: the failure takes the normal reconnect path, and this names the way out at
+     * most every {@link #STRANDED_LOG_INTERVAL_MS}.
+     */
+    private void logStrandedIfDue(Throwable failure) {
+        GroupProtocolSelector selector = protocolSelector;
+        String fallbackReason = selector == null ? null : selector.fallbackReason();
+        if (fallbackReason == null || !PollFailureClassifier.isInconsistentGroupProtocolFailure(failure)) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (lastStrandedLogMs != 0L && now - lastStrandedLogMs < STRANDED_LOG_INTERVAL_MS) {
+            return;
+        }
+        lastStrandedLogMs = now;
+        AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.stranded")
+                .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
+                .with("fallbackReason", fallbackReason)
+                .with("message", failure.getMessage())
+                .with("action", "redeploy the integration flow once the consumer-protocol members of the group "
+                        + "are gone, or check the broker policy group.consumer.migration.policy"));
     }
 
     /**
@@ -1280,28 +1382,32 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     }
 
     /**
-     * Handles a {@link FencedInstanceIdException} with a dedicated cooldown instead of the
+     * Handles a {@link FencedInstanceIdException}, and the other static-member conflicts of
+     * {@link PollFailureClassifier#findFencedCause}, with a dedicated cooldown instead of the
      * generic {@link #maybeReconnectAfterPollFailure()} path. Rebuilding immediately with the same
      * {@code group.instance.id} usually collides with the still-registered stale session again
      * (broker only drops it after {@code session.timeout.ms}), producing a rebuild storm every
-     * ~15-20s. Waiting out {@link #FENCED_COOLDOWN_BASE_MS} first lets that stale session expire,
+     * ~15-20s. Waiting out {@link #fencedCooldownBaseMs} first lets that stale session expire,
      * so the rejoin actually succeeds. Repeated fencing backs off exponentially up to
      * {@link #FENCED_COOLDOWN_MAX_MS}; a successful poll (see {@link #reportConnectionHealthy()})
      * resets the backoff.
      */
     private void handleFencedInstanceIdFailure(Throwable failure) {
+        GroupProtocol protocol = currentGroupProtocol();
+        Throwable cause = PollFailureClassifier.findFencedCause(failure, protocol);
         long baseCooldown = Math.min(
-                FENCED_COOLDOWN_BASE_MS * (1L << Math.min(fencedBackoffAttempt, 10)),
+                fencedCooldownBaseMs(protocol) * (1L << Math.min(fencedBackoffAttempt, 10)),
                 FENCED_COOLDOWN_MAX_MS);
         long jitter = (long) (Math.random() * FENCED_COOLDOWN_JITTER_MS);
         long cooldownMs = baseCooldown + jitter;
         fencedCooldownUntilMs = System.currentTimeMillis() + cooldownMs;
         fencedBackoffAttempt++;
 
-        LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: FencedInstanceIdException for topic='{}' group='{}' "
+        LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: {} for topic='{}' group='{}' "
                         + "(static member id conflict, KIP-345). Cooling down for {}ms (attempt={}) before "
                         + "rebuilding the consumer, instead of rebuilding immediately, so the stale broker-side "
                         + "session has time to expire. exMsg='{}'",
+                (cause != null ? cause : failure).getClass().getSimpleName(),
                 endpoint.getEffectiveTopic(), endpoint.getGroupId(), cooldownMs, fencedBackoffAttempt,
                 failure.getMessage());
 
@@ -1310,6 +1416,14 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         closeConsumerQuietly();
         consecutivePollFailures = 0;
         firstPollFailureMs = 0L;
+    }
+
+    /**
+     * The base of the static-member cooldown: the session the broker still holds for the old
+     * member has to expire first, and its timeout depends on the protocol.
+     */
+    static long fencedCooldownBaseMs(GroupProtocol protocol) {
+        return protocol == GroupProtocol.CONSUMER ? CONSUMER_FENCED_COOLDOWN_BASE_MS : FENCED_COOLDOWN_BASE_MS;
     }
 
     /**
@@ -1392,9 +1506,15 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             // at INFO too. That made a reconnect indistinguishable from a consumer that had simply
             // gone quiet. It is affordable at ERROR only because of the reset below; unbounded it
             // would have added a second ERROR line to every failed poll.
-            LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: closing consumer for reconnect (consecutiveFailures={} durationMs={} reason={})",
+            GroupProtocol protocol = currentGroupProtocol();
+            LOG.error("[CPI-KAFKA-PLUS-DIAG] poll: closing consumer for reconnect (consecutiveFailures={} durationMs={} reason={} groupProtocol={}){}",
                     consecutivePollFailures, durationMs,
-                    countExceeded ? (durationExceeded ? "count+duration" : "count") : "duration");
+                    countExceeded ? (durationExceeded ? "count+duration" : "count") : "duration",
+                    protocol.configValue(),
+                    protocol == GroupProtocol.CONSUMER && !joinedOnce
+                            ? " — the consumer group protocol has not joined the group yet; Group Protocol = Classic "
+                                    + "forces this channel onto the classic protocol"
+                            : "");
             initialized = false;
             closeConsumerQuietly();
             consecutivePollFailures = 0;
