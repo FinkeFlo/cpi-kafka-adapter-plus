@@ -514,13 +514,18 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
   group heartbeat with an error the client cannot recover from, for example
   `GroupIdNotFoundException` "Consumer group <g> not found." after the group was deleted,
   `GroupMaxSizeReachedException` for a full group, or an error code the client does not know. Such a
-  client returns no records from then on without failing again, so the adapter closes it and builds
-  a new one on the next poll (another `consumer.groupProtocol.selected`), which joins the group
-  again; the channel reports a connection error until a poll of the new client succeeds. `exception`
-  and `message` give the broker's answer, and before the first join `action` adds that
-  **Group Protocol** = *Classic* forces the classic protocol. The emit poll writes a `poll: FAILED`
-  line before it. If the cause persists, every poll builds a new client; the line then repeats at
-  most every 5 minutes, with `rebuildsNotLogged` counting the rebuilds in between.
+  client returns no records from then on without failing again, so the adapter closes it at once
+  and builds a new one on the next poll (another `consumer.groupProtocol.selected`), which joins
+  the group again; the channel reports a connection error until the new client has joined and
+  polled. `exception` and `message` give the broker's answer, and before the first join `action`
+  adds that **Group Protocol** = *Classic* forces the classic protocol. The emit poll writes a
+  `poll: FAILED` line before it. If the new client fails too, the cause persists, and the adapter
+  backs off: the next rebuild waits 10 s, and every further failure doubles the wait up to
+  2 minutes (plus up to 2 s jitter), until a rebuilt client joins. `attempt` counts the failures in
+  a row and `nextRebuildInMs` gives the wait (0 for the immediate first rebuild). The line, and
+  the `consumer.groupProtocol.selected` line of the rebuild after it, repeat at most every
+  5 minutes, with `rebuildsNotLogged` counting the rebuilds in between. A restart of the channel
+  ends the backoff.
 - `consumer.groupProtocol.stranded`: after a fallback, the classic member is refused with
   `InconsistentGroupProtocolException` because consumer-protocol members still hold the group and
   the broker's `group.consumer.migration.policy` is `disabled` (Kafka 4.2.2 and later). The

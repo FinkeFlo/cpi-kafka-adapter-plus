@@ -81,6 +81,16 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private static final long STRANDED_LOG_INTERVAL_MS = 300_000L;
     /** Minimum gap between two {@code consumer.groupProtocol.clientFailed} lines. */
     private static final long CLIENT_FAILED_LOG_INTERVAL_MS = 300_000L;
+    /**
+     * Wait before the second rebuild of a client the broker ended for good (#326). The first rebuild
+     * is immediate, so a deleted group heals within seconds; a cause that persists (for example a
+     * group at {@code group.consumer.max.size}) doubles the wait from here on every further failure.
+     */
+    static final long CLIENT_FAILED_BACKOFF_BASE_MS = 10_000L;
+    /** Upper bound of that wait, as for the static-member cooldown. */
+    static final long CLIENT_FAILED_BACKOFF_MAX_MS = 120_000L;
+    /** Random spread added to that wait, so channels that failed together do not rebuild in lockstep. */
+    static final long CLIENT_FAILED_BACKOFF_JITTER_MS = 2_000L;
     static final int SESSION_TIMEOUT_MS = 30_000;
     // A pending Classic join needs another poll well within the session timeout (#325).
     private static final long KEEP_ALIVE_INTERVAL_SECONDS = SESSION_TIMEOUT_MS / 3 / 1000L;
@@ -182,6 +192,15 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     private long lastClientFailedLogMs = 0L;
     /** Rebuilds after a failed client since the last {@code consumer.groupProtocol.clientFailed} line. */
     private int clientFailedRebuildsNotLogged = 0;
+    /**
+     * Clients the broker ended for good since a rebuilt client last joined and polled. 0 = none:
+     * {@link #reportConnectionHealthy()} reports as usual.
+     */
+    private int clientFailedAttempt = 0;
+    /** 0 = no wait; otherwise the epoch ms before which no client is rebuilt after such a failure. */
+    private long clientFailedRebuildNotBeforeMs = 0L;
+    /** The rebuild follows a {@code clientFailed} line that was throttled: its {@code selected} line is too. */
+    private boolean clientFailedRebuildLogSuppressed;
 
     private final RecordProcessor.ConsumerCallback consumerCallback = new RecordProcessor.ConsumerCallback() {
         @Override
@@ -285,6 +304,9 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         lastStrandedLogMs = 0L;
         lastClientFailedLogMs = 0L;
         clientFailedRebuildsNotLogged = 0;
+        clientFailedAttempt = 0;
+        clientFailedRebuildNotBeforeMs = 0L;
+        clientFailedRebuildLogSuppressed = false;
 
         // Fail-fast: validate shared configuration (Schema Registry, JSON Schema, SASL)
         endpoint.validateConfiguration();
@@ -501,7 +523,9 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
             Properties props = buildConsumerProperties();
             LOG.debug("[CPI-KAFKA-PLUS-DIAG] ensureInitialized: consumer properties built, security={}, sasl={}, credentialAlias='{}'",
                     endpoint.getSecurityProtocol(), endpoint.getSaslMechanism(), endpoint.getCredentialAlias());
-            if (!initFailureLogSuppressed) {
+            boolean selectedLogSuppressed = initFailureLogSuppressed || clientFailedRebuildLogSuppressed;
+            clientFailedRebuildLogSuppressed = false;
+            if (!selectedLogSuppressed) {
                 String groupInstanceId = props.getProperty(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG);
                 AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.selected")
                         .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
@@ -645,6 +669,10 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
         }
 
         if (isFencedCooldownActive()) {
+            return 0;
+        }
+
+        if (isClientFailedBackoffActive()) {
             return 0;
         }
 
@@ -1141,38 +1169,80 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
      * because the group was deleted (#326). kafka-clients throws it from one poll only; every later
      * poll of that client returns no records without throwing, so the channel would look healthy
      * and consume nothing. Closes the client, so that the next tick builds a new one that joins
-     * again, and reports a connection error until a poll of the new client succeeds. At most one
-     * rebuild per tick; the line is logged at most every {@link #CLIENT_FAILED_LOG_INTERVAL_MS}.
+     * again, and reports a connection error until the new client has joined and polled. The first
+     * rebuild comes on the next tick; if the new client fails too, the rebuild after it waits
+     * {@link #clientFailedRebuildDelayMs}, until a rebuilt client joins. The line is logged at most
+     * every {@link #CLIENT_FAILED_LOG_INTERVAL_MS}, and so is the {@code selected} line of a rebuild.
      */
     private void handleClientFailed(Throwable failure) {
         Throwable cause = PollFailureClassifier.findClientFailedCause(failure, GroupProtocol.CONSUMER);
         if (cause == null) {
             cause = failure;
         }
+        clientFailedAttempt++;
         long now = System.currentTimeMillis();
+        long nextRebuildInMs = clientFailedRebuildDelayMs(clientFailedAttempt);
+        clientFailedRebuildNotBeforeMs = nextRebuildInMs > 0 ? now + nextRebuildInMs : 0L;
         if (lastClientFailedLogMs == 0L || now - lastClientFailedLogMs >= CLIENT_FAILED_LOG_INTERVAL_MS) {
+            String action = nextRebuildInMs > 0
+                    ? "rebuilding the consumer once nextRebuildInMs has passed"
+                    : "rebuilding the consumer on the next poll";
             AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("consumer.groupProtocol.clientFailed")
                     .with("topic", endpoint.getEffectiveTopic()).with("groupId", endpoint.getGroupId())
                     .with("exception", cause.getClass().getName())
                     .with("message", cause.getMessage())
                     .with("joinedOnce", joinedOnce)
+                    .with("attempt", clientFailedAttempt)
+                    .with("nextRebuildInMs", nextRebuildInMs)
                     .withOptional("rebuildsNotLogged", clientFailedRebuildsNotLogged > 0
                             ? clientFailedRebuildsNotLogged : null)
                     .with("action", joinedOnce
-                            ? "rebuilding the consumer on the next poll"
-                            : "rebuilding the consumer on the next poll; the consumer group protocol has not "
-                                    + "joined the group yet, Group Protocol = Classic forces this channel onto "
-                                    + "the classic protocol"));
+                            ? action
+                            : action + "; the consumer group protocol has not joined the group yet, "
+                                    + "Group Protocol = Classic forces this channel onto the classic protocol"));
             lastClientFailedLogMs = now;
             clientFailedRebuildsNotLogged = 0;
+            clientFailedRebuildLogSuppressed = false;
         } else {
             clientFailedRebuildsNotLogged++;
+            clientFailedRebuildLogSuppressed = true;
         }
         reportConnectionError(failure);
         initialized = false;
         closeConsumerQuietly();
         consecutivePollFailures = 0;
         firstPollFailureMs = 0L;
+    }
+
+    /**
+     * The wait before rebuilding a client after the {@code attempt}-th such failure in a row: none
+     * for the first, then {@link #CLIENT_FAILED_BACKOFF_BASE_MS} doubling up to
+     * {@link #CLIENT_FAILED_BACKOFF_MAX_MS}, plus up to {@link #CLIENT_FAILED_BACKOFF_JITTER_MS}.
+     */
+    static long clientFailedRebuildDelayMs(int attempt) {
+        if (attempt <= 1) {
+            return 0L;
+        }
+        long backoff = Math.min(CLIENT_FAILED_BACKOFF_BASE_MS * (1L << Math.min(attempt - 2, 10)),
+                CLIENT_FAILED_BACKOFF_MAX_MS);
+        return backoff + (long) (Math.random() * CLIENT_FAILED_BACKOFF_JITTER_MS);
+    }
+
+    /**
+     * {@code true} while the rebuild after a failed client waits; also clears an elapsed wait, as
+     * {@link #isFencedCooldownActive()} does.
+     */
+    private boolean isClientFailedBackoffActive() {
+        if (clientFailedRebuildNotBeforeMs == 0L) {
+            return false;
+        }
+        if (System.currentTimeMillis() < clientFailedRebuildNotBeforeMs) {
+            return true;
+        }
+        LOG.info("[CPI-KAFKA-PLUS-DIAG] poll: client rebuild backoff elapsed, rebuilding for topic='{}' group='{}' "
+                + "(attempt={})", endpoint.getEffectiveTopic(), endpoint.getGroupId(), clientFailedAttempt);
+        clientFailedRebuildNotBeforeMs = 0L;
+        return false;
     }
 
     /**
@@ -1234,9 +1304,18 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
     /**
      * Publishes an OK connection/consumption status to CPI on the first successful poll, and again
      * on any later recovery. Idempotent while already OK, so a steadily-polling consumer does not
-     * spam the integration-flow monitor.
+     * spam the integration-flow monitor. After the broker ended a client for good, only a poll of a
+     * rebuilt client that has joined counts, and it ends the rebuild backoff.
      */
     private void reportConnectionHealthy() {
+        if (clientFailedAttempt > 0) {
+            if (!joinedOnce) {
+                // A client rebuilt after the broker ended the last one is healthy once it has joined:
+                // its first polls return no records before a persisting fatal error arrives (#326).
+                return;
+            }
+            clientFailedAttempt = 0;
+        }
         if (connStatus != ConnStatus.OK) {
             connStatus = ConnStatus.OK;
             tracingHelper.publishConnectionStatus(true, null);

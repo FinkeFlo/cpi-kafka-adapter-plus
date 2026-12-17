@@ -630,8 +630,8 @@ public class ConsumerPollFailureTest {
             assertClientFailed(tick);
             assertLogged(tick, "ERROR " + CONSUMER + " - [CPI-KAFKA-PLUS-DIAG] consumer.groupProtocol.clientFailed "
                     + "topic=orders groupId=g exception=org.apache.kafka.common.errors.GroupIdNotFoundException "
-                    + "message='" + GROUP_DELETED + "' joinedOnce=true action='rebuilding the consumer on the next "
-                    + "poll'");
+                    + "message='" + GROUP_DELETED + "' joinedOnce=true attempt=1 nextRebuildInMs=0 "
+                    + "action='rebuilding the consumer on the next poll'");
             Assert.assertEquals(GroupProtocol.CONSUMER, tick.consumer.currentGroupProtocol());
             assertNotLogged(tick, "consumer.groupProtocol.fallback");
             assertNotLogged(tick, "poll: closing consumer for reconnect");
@@ -645,7 +645,8 @@ public class ConsumerPollFailureTest {
         assertClientFailed(tick);
         assertLogged(tick, "ERROR " + CONSUMER + " - [CPI-KAFKA-PLUS-DIAG] consumer.groupProtocol.clientFailed "
                 + "topic=orders groupId=g exception=org.apache.kafka.common.errors.GroupIdNotFoundException "
-                + "message='" + GROUP_DELETED + "' joinedOnce=false action='rebuilding the consumer on the next poll; "
+                + "message='" + GROUP_DELETED + "' joinedOnce=false attempt=1 nextRebuildInMs=0 "
+                + "action='rebuilding the consumer on the next poll; "
                 + "the consumer group protocol has not joined the group yet, Group Protocol = Classic forces this "
                 + "channel onto the classic protocol'");
         Assert.assertEquals("no fallback: the group was deleted, the broker supports the protocol",
@@ -671,26 +672,127 @@ public class ConsumerPollFailureTest {
             Assert.assertEquals(1, rebuilt.polls);
             Assert.assertEquals("healthy only after a poll of the rebuilt client", List.of(false, true),
                     tick.tracing.published);
+            Assert.assertEquals("the joined client ends the backoff", 0, tick.field("clientFailedAttempt"));
         }
     }
 
-    @Test
-    public void aRepeatedFatalGroupErrorRebuildsEveryTimeButLogsOnceInFiveMinutes() throws Exception {
-        Tick tick = tick(Path.EMIT, new GroupMaxSizeReachedException("The consumer group has reached its maximum "
-                + "capacity of 1 members."), "SASL_SSL", GroupProtocol.CONSUMER, true);
-        Assert.assertEquals(1, count(tick.lines, "consumer.groupProtocol.clientFailed"));
+    private static final String GROUP_FULL = "The consumer group has reached its maximum capacity of 1 members.";
 
+    @Test
+    public void aRepeatedFatalGroupErrorBacksOffTheRebuild() throws Exception {
+        Tick tick = tick(Path.EMIT, new GroupMaxSizeReachedException(GROUP_FULL), "SASL_SSL", GroupProtocol.CONSUMER,
+                false);
+        assertClientFailed(tick);
+
+        // The first rebuild is immediate; its client fails too.
         List<String> again = new ArrayList<>();
+        long before = System.currentTimeMillis();
         FailingKafkaConsumer second = runTickWith(tick, new GroupMaxSizeReachedException("full"), again);
-        Assert.assertEquals("rebuilt again", 1, second.closes);
+        long after = System.currentTimeMillis();
+        Assert.assertEquals("the first rebuild was polled", 1, second.polls);
+        Assert.assertEquals("closed again", 1, second.closes);
         Assert.assertEquals(Boolean.FALSE, tick.field("initialized"));
+        Assert.assertEquals(2, tick.field("clientFailedAttempt"));
+        assertRebuildNotBefore(tick, before, after, 10_000L);
         Assert.assertEquals("throttled for 5 minutes", 0, count(again, "consumer.groupProtocol.clientFailed"));
 
+        // Until then a tick builds and polls nothing, and reports nothing.
+        assertNextTickDoesNotPoll(tick);
+        Assert.assertEquals(List.of(false), tick.tracing.published);
+
+        // Every further failure doubles the wait, up to 2 minutes.
+        long[] waits = {20_000L, 40_000L, 80_000L, 120_000L, 120_000L};
+        for (int i = 0; i < waits.length; i++) {
+            tick.set("clientFailedRebuildNotBeforeMs", System.currentTimeMillis() - 1L);
+            before = System.currentTimeMillis();
+            FailingKafkaConsumer next = runTickWith(tick, new GroupMaxSizeReachedException("full"),
+                    new ArrayList<>());
+            after = System.currentTimeMillis();
+            Assert.assertEquals(1, next.polls);
+            Assert.assertEquals(3 + i, tick.field("clientFailedAttempt"));
+            assertRebuildNotBefore(tick, before, after, waits[i]);
+        }
+        Assert.assertEquals(List.of(false), tick.tracing.published);
+
+        // The throttled line names the attempt and the wait, and the rebuilds it left out.
         tick.set("lastClientFailedLogMs", System.currentTimeMillis() - 300_000L);
+        tick.set("clientFailedRebuildNotBeforeMs", 0L);
         List<String> later = new ArrayList<>();
         runTickWith(tick, new GroupMaxSizeReachedException("full"), later);
-        Assert.assertEquals(String.join("\n", later), 1, later.stream().filter(line ->
-                line.contains("consumer.groupProtocol.clientFailed") && line.contains("rebuildsNotLogged=1")).count());
+        Matcher m = Pattern.compile("consumer\\.groupProtocol\\.clientFailed .* joinedOnce=false attempt=8 "
+                + "nextRebuildInMs=(\\d+) rebuildsNotLogged=6 action='rebuilding the consumer once nextRebuildInMs "
+                + "has passed; the consumer group protocol has not joined").matcher(String.join("\n", later));
+        Assert.assertTrue(String.join("\n", later), m.find());
+        long logged = Long.parseLong(m.group(1));
+        Assert.assertTrue("logged wait " + logged, logged >= 120_000L && logged < 122_000L);
+    }
+
+    @Test
+    public void theRebuildBackoffDoublesFromTenSecondsUpToTwoMinutes() {
+        Assert.assertEquals("the first rebuild is immediate", 0L, CpiKafkaPlusConsumer.clientFailedRebuildDelayMs(1));
+        long[] base = {10_000L, 20_000L, 40_000L, 80_000L, 120_000L, 120_000L};
+        for (int i = 0; i < base.length; i++) {
+            for (int sample = 0; sample < 50; sample++) {
+                long delay = CpiKafkaPlusConsumer.clientFailedRebuildDelayMs(i + 2);
+                Assert.assertTrue("attempt " + (i + 2) + ": " + delay, delay >= base[i] && delay < base[i] + 2_000L);
+            }
+        }
+        long far = CpiKafkaPlusConsumer.clientFailedRebuildDelayMs(Integer.MAX_VALUE);
+        Assert.assertTrue("capped: " + far, far >= 120_000L && far < 122_000L);
+    }
+
+    @Test
+    public void aRebuiltClientIsHealthyOnlyOnceItHasJoined() throws Exception {
+        Tick tick = tick(Path.EMIT, new GroupMaxSizeReachedException(GROUP_FULL), "SASL_SSL", GroupProtocol.CONSUMER,
+                false);
+        Assert.assertEquals(List.of(false), tick.tracing.published);
+
+        // The rebuilt client has not joined: its polls return nothing before the error comes.
+        FailingKafkaConsumer rebuilt = runTickWith(tick, null, new ArrayList<>());
+        Assert.assertEquals(1, rebuilt.polls);
+        Assert.assertEquals("not healthy before the join", List.of(false), tick.tracing.published);
+        Assert.assertEquals(1, tick.field("clientFailedAttempt"));
+
+        // It joins: the next poll reports the channel healthy and ends the backoff.
+        tick.set("joinedOnce", true);
+        runTick(tick, new ArrayList<>());
+        Assert.assertEquals(List.of(false, true), tick.tracing.published);
+        Assert.assertEquals(0, tick.field("clientFailedAttempt"));
+
+        // A later failure starts over: rebuilt at once.
+        tick.set("joinedOnce", false);
+        FailingKafkaConsumer failing = runTickWith(tick, new GroupIdNotFoundException(GROUP_DELETED),
+                new ArrayList<>());
+        Assert.assertEquals(1, failing.closes);
+        Assert.assertEquals(1, tick.field("clientFailedAttempt"));
+        Assert.assertEquals(0L, tick.field("clientFailedRebuildNotBeforeMs"));
+    }
+
+    @Test
+    public void aRestartEndsTheRebuildBackoff() throws Exception {
+        Tick tick = tick(Path.EMIT, new GroupMaxSizeReachedException(GROUP_FULL), "PLAINTEXT", GroupProtocol.CONSUMER,
+                false);
+        runTickWith(tick, new GroupMaxSizeReachedException("full"), new ArrayList<>());
+        Assert.assertEquals(2, tick.field("clientFailedAttempt"));
+        Assert.assertNotEquals(0L, tick.field("clientFailedRebuildNotBeforeMs"));
+
+        tick.consumer.doStop();
+        tick.consumer.doStart();
+        try {
+            Assert.assertEquals(0, tick.field("clientFailedAttempt"));
+            Assert.assertEquals(0L, tick.field("clientFailedRebuildNotBeforeMs"));
+            Assert.assertEquals(Boolean.FALSE, tick.field("clientFailedRebuildLogSuppressed"));
+            Assert.assertEquals(0L, tick.field("lastClientFailedLogMs"));
+        } finally {
+            tick.consumer.doStop();
+        }
+    }
+
+    /** The rebuild waits {@code base} plus up to 2 s jitter from the failed tick. */
+    private static void assertRebuildNotBefore(Tick tick, long before, long after, long base) throws Exception {
+        long notBefore = (Long) tick.field("clientFailedRebuildNotBeforeMs");
+        Assert.assertTrue("rebuild not before " + notBefore + ", tick " + before + ".." + after + ", base " + base,
+                notBefore >= before + base && notBefore < after + base + 2_000L);
     }
 
     // --- a wakeup on stop is not a failure ---
@@ -806,6 +908,8 @@ public class ConsumerPollFailureTest {
         Assert.assertEquals(0L, tick.field("firstPollFailureMs"));
         Assert.assertEquals(0L, tick.field("fencedCooldownUntilMs"));
         Assert.assertEquals(0, tick.field("fencedBackoffAttempt"));
+        Assert.assertEquals(1, tick.field("clientFailedAttempt"));
+        Assert.assertEquals("the first rebuild is immediate", 0L, tick.field("clientFailedRebuildNotBeforeMs"));
         assertPublishedOnce(tick, tick.failure);
         Assert.assertEquals(1, count(tick.lines, "consumer.groupProtocol.clientFailed"));
     }
