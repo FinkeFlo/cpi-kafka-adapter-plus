@@ -52,8 +52,9 @@ final class RebalanceLogger implements ConsumerRebalanceListener {
     /**
      * Optional hook invoked on rebalance transitions so pending offsets can be
      * committed while partitions are still owned (revoke) or dropped when they are
-     * lost, and the consumer learns that it has joined its group (assign). Kept separate from the logging concern and free of any
-     * {@code KafkaConsumer} dependency so this listener stays unit-testable.
+     * lost, and the consumer learns that it has joined its group (assign). Kept
+     * separate from the logging concern and free of any {@code KafkaConsumer}
+     * dependency so this listener stays unit-testable.
      */
     interface RebalanceCommitHook {
         /** Commit pending offsets for partitions being revoked (still owned here). */

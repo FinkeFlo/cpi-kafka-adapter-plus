@@ -43,12 +43,10 @@ final class GroupProtocolSelector {
 
     /**
      * Switches to {@link GroupProtocol#CLASSIC} if the current protocol is
-     * {@link GroupProtocol#CONSUMER}.
+     * {@link GroupProtocol#CONSUMER}. Synchronized, so that the check and the switch are one step:
+     * of two concurrent callers only one switches, independent of which thread calls.
      *
      * @param reason why the consumer protocol cannot be used, kept for {@link #fallbackReason()}
-     * Synchronized, so that the check and the switch are one step: of two concurrent callers only
-     * one switches, independent of which thread calls.
-     *
      * @return {@code true} if this call switched the protocol, {@code false} if it already was Classic
      */
     synchronized boolean fallBack(String reason) {

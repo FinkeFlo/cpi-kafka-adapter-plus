@@ -113,7 +113,7 @@ next poll (see [Dead Letter Queue](features/dead-letter-queue.md#retries-and-max
 A slow integration flow call can still run past the limit. Check `consumer.poll.intervalExceeded`
 and leave room for processing and commits when setting downstream timeouts.
 
-### After an undeploy, why do the partitions stay with the old consumer for 30 seconds?
+### After an undeploy, why do the partitions stay with the old consumer until its session expires?
 
 Because of static membership, the consumer sends no `LeaveGroup` when the integration flow stops:
 kafka-clients 4.4.0 sends it only for a member without `group.instance.id`. The broker keeps the

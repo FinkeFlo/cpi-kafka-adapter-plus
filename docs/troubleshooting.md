@@ -500,7 +500,7 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
     `group.version` at 0;
   - `GroupIdNotFoundException` "Cannot upgrade classic group <g> to consumer group because online
     upgrade is disabled.": the group is already running on the classic protocol and the broker's
-    `group.consumer.migration.policy` is `disabled` or `downgrade`.
+    `group.consumer.migration.policy` is `disabled`.
 
   On such a broker every start of the channel, on every node, shows the same sequence:
   `consumer.groupProtocol.selected` with `groupProtocol=consumer`, this `consumer.groupProtocol.fallback`

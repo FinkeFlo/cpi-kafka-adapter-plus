@@ -339,12 +339,15 @@ public class CpiKafkaPlusConsumer extends ScheduledPollConsumer {
 
         // Step 3: Close the KafkaConsumer on a thread that now has exclusive access.
         //         Timeout 15s allows the client to flush any pending commit.
-        //         A static member (group.instance.id set, see buildConsumerProperties) sends no
-        //         LeaveGroup on close (kafka-clients 4.3.1, AbstractCoordinator
-        //         .shouldSendLeaveGroupRequest): the broker keeps its partitions until
-        //         session.timeout.ms (30 s) has passed, and a member that rejoins with the
-        //         same id within that time gets them back without a rebalance (KIP-345).
-        //         Only a dynamic member leaves the group here (#193).
+        //         A static member (group.instance.id set, see buildConsumerProperties) does not
+        //         leave its group for good on close, so a member that rejoins with the same id
+        //         gets its partitions back without a rebalance (KIP-345); only a dynamic member
+        //         leaves the group here (#193). Under the classic protocol it sends no LeaveGroup
+        //         (kafka-clients 4.4.0, AbstractCoordinator.shouldSendLeaveGroupRequest) and the
+        //         broker keeps its partitions until session.timeout.ms (30 s) has passed. Under
+        //         the consumer protocol it sends a temporary leave (heartbeat with member epoch
+        //         -2, ConsumerMembershipManager.leaveGroupEpoch) and the broker keeps it
+        //         registered until group.consumer.session.timeout.ms (default 45 s) has passed.
         if (kafkaConsumer != null) {
             final KafkaConsumer<byte[], byte[]> consumerRef = kafkaConsumer;
             try {
