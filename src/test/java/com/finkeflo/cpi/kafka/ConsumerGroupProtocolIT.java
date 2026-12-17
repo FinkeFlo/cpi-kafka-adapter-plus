@@ -56,6 +56,7 @@ import org.apache.kafka.clients.admin.MemberToRemove;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.RemoveMembersFromConsumerGroupOptions;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -64,7 +65,9 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.GroupType;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -810,6 +813,153 @@ public class ConsumerGroupProtocolIT {
     }
 
     // ------------------------------------------------------------------------------------------
+    // Error handling and commit strategies under the consumer protocol
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * STREAMING with a DLQ: a record the integration flow fails on permanently (a poison pill) goes
+     * to the DLQ at once, the records around it are delivered, and everything is committed.
+     */
+    @Test
+    public void streamingRoutesAPoisonPillToTheDlqUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("poison");
+        String dlqTopic = topic + "-dlq";
+        String group = group("poison");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        KafkaTestInfrastructure.createTopic(bootstrap, dlqTopic, 1);
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("consumptionMode", "STREAMING");
+        params.put("dlqEnabled", "true");
+        params.put("dlqTopic", dlqTopic);
+        params.put("dlqMaxRetries", "0");
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, params);
+        Deliveries deliveries = new Deliveries();
+        AdapterMember member = streamingMember(endpoint, group + "-m", deliveries.processor("m", () -> {
+            if (deliveries.values().get(deliveries.total() - 1).startsWith("poison")) {
+                throw new NullPointerException("poison pill");
+            }
+        }));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> member.joinedOnce() && describe(admin, group).members().size() == 1);
+            produce(bootstrap, topic, 0, "good", 2);
+            produce(bootstrap, topic, 0, "poison", 1);
+            produce(bootstrap, topic, 0, "late", 2);
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 5 && lag(admin, group, topic, 1) == 0);
+            List<ConsumerRecord<String, String>> dlq = readAll(bootstrap, dlqTopic, 1, 30_000L);
+            report("streamingPoisonPill", "deliveries " + deliveries.values() + "; dlq " + dlq.size() + "; group "
+                    + summary(describe(admin, group)));
+
+            Assert.assertEquals(List.of("good-v0", "good-v1", "poison-v0", "late-v0", "late-v1"), deliveries.values());
+            Assert.assertEquals(1, dlq.size());
+            Assert.assertEquals("poison-v0", dlq.get(0).value());
+            Assert.assertEquals("PERMANENT", header(dlq.get(0), "CpiKafkaPlusDlqErrorType"));
+            Assert.assertEquals("2", header(dlq.get(0), "CpiKafkaPlusDlqOriginalOffset"));
+            Assert.assertEquals(Long.valueOf(5L), committed(admin, group).get(new TopicPartition(topic, 0)));
+            assertStayedOnTheConsumerProtocol(admin, group, member);
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    /**
+     * STREAMING without a DLQ, Error Handling Retry: a record that fails twice holds its partition
+     * back (paused, rewound, resumed after the retry delay) and nothing after it is delivered or
+     * committed until it succeeds.
+     */
+    @Test
+    public void streamingRetryBacksOffThePartitionUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("retry");
+        String group = group("retry");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("consumptionMode", "STREAMING");
+        params.put("errorHandling", "RETRY");
+        params.put("retryDelaySeconds", "1");
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, params);
+        Deliveries deliveries = new Deliveries();
+        int[] flakyAttempts = {0};
+        AdapterMember member = streamingMember(endpoint, group + "-m", deliveries.processor("m", () -> {
+            if (deliveries.values().get(deliveries.total() - 1).startsWith("flaky") && ++flakyAttempts[0] <= 2) {
+                throw new IllegalStateException("flaky attempt " + flakyAttempts[0]);
+            }
+        }));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> member.joinedOnce() && describe(admin, group).members().size() == 1);
+            produce(bootstrap, topic, 0, "first", 1);
+            produce(bootstrap, topic, 0, "flaky", 1);
+            produce(bootstrap, topic, 0, "after", 2);
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.values().contains("after-v1") && lag(admin, group, topic, 1) == 0);
+            List<String> retries = log.linesWith(topic).stream()
+                    .filter(line -> line.contains("consumer.partition.retry")).collect(Collectors.toList());
+            report("streamingRetry", "deliveries " + deliveries.values() + "; retries " + retries);
+
+            Assert.assertEquals("the flaky record is retried in place, nothing after it is delivered first",
+                    List.of("first-v0", "flaky-v0", "flaky-v0", "flaky-v0", "after-v0", "after-v1"),
+                    deliveries.values());
+            Assert.assertEquals(String.join("\n", retries), 2, retries.size());
+            for (String line : retries) {
+                Assert.assertTrue(line, line.contains("partition=0 offset=1 "));
+            }
+            // The partition waited out the retry delay before each attempt.
+            Assert.assertTrue(deliveries.toString(), deliveries.at(2) - deliveries.at(1) >= 900L);
+            Assert.assertTrue(deliveries.toString(), deliveries.at(3) - deliveries.at(2) >= 900L);
+            Assert.assertEquals(Long.valueOf(4L), committed(admin, group).get(new TopicPartition(topic, 0)));
+            assertStayedOnTheConsumerProtocol(admin, group, member);
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    /** Commit Strategy Auto: the client commits on its own (auto commit), every record once. */
+    @Test
+    public void autoCommitDeliversAndCommitsUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("auto");
+        String group = group("auto");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
+        produce(bootstrap, topic, 0, "p0", 5);
+        produce(bootstrap, topic, 1, "p1", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Map.of("commitStrategy", "AUTO"));
+        Assert.assertEquals("true", member(endpoint).buildConsumerProperties()
+                .get(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG).toString());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember member = consumerMember(endpoint, group + "-m", deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            // Auto commit runs every 5 s; the lag reaches zero only through it.
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 10 && lag(admin, group, topic, 2) == 0);
+            report("autoCommit", "deliveries " + deliveries.perOffset() + "; committed " + committed(admin, group));
+
+            Assert.assertEquals(deliveries.toString(), 10, deliveries.total());
+            Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertEquals(Long.valueOf(5L), committed(admin, group).get(new TopicPartition(topic, 0)));
+            Assert.assertEquals(Long.valueOf(5L), committed(admin, group).get(new TopicPartition(topic, 1)));
+            assertStayedOnTheConsumerProtocol(admin, group, member);
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    /** The test ran where it should: the group is a consumer group, and nothing fell back to Classic. */
+    private static void assertStayedOnTheConsumerProtocol(Admin admin, String group, AdapterMember member)
+            throws Exception {
+        Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+        Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
+        Assert.assertEquals(List.of("consumer"), selected(group, member.instanceId));
+        Assert.assertEquals(Collections.emptyList(), lines(group, FALLBACK));
+        Assert.assertEquals(Collections.emptyList(), lines(group, "consumer.groupProtocol.clientFailed"));
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Stop and join
     // ------------------------------------------------------------------------------------------
 
@@ -1038,6 +1188,22 @@ public class ConsumerGroupProtocolIT {
                 Collections.<String, Object>emptyMap());
     }
 
+    /** A consumer-protocol member scheduled as STREAMING is: greedy, 1 s between idle polls. */
+    private static AdapterMember streamingMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
+            Processor processor) {
+        Assert.assertTrue(endpoint.isStreamingMode());
+        AdapterMember member = consumerMember(endpoint, instanceId, processor);
+        member.setGreedy(true);
+        member.setDelay(1000L);
+        return member;
+    }
+
+    /** A member that is never started, to read the properties it would build. */
+    private static AdapterMember member(CpiKafkaPlusEndpoint endpoint) {
+        return new AdapterMember(endpoint, "unused", exchange -> { }, GroupProtocol.CONSUMER,
+                Collections.<String, Object>emptyMap());
+    }
+
     /** A consumer-protocol member without a scheduler: the test calls {@code poll()} itself. */
     private static AdapterMember manualMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
             Processor processor) {
@@ -1242,6 +1408,32 @@ public class ConsumerGroupProtocolIT {
         } catch (Exception e) {
             throw new IllegalStateException("produce failed", e);
         }
+    }
+
+    /** All records of {@code topic} on {@code bootstrap}, read from the beginning by a fresh group. */
+    private static List<ConsumerRecord<String, String>> readAll(String bootstrap, String topic, int expected,
+            long timeoutMs) {
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, "it-cgp-reader-" + System.nanoTime());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        List<ConsumerRecord<String, String>> result = new ArrayList<>();
+        try (KafkaConsumer<String, String> reader = new KafkaConsumer<>(props, new StringDeserializer(),
+                new StringDeserializer())) {
+            reader.subscribe(List.of(topic));
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (result.size() < expected && System.currentTimeMillis() < deadline) {
+                for (ConsumerRecord<String, String> record : reader.poll(Duration.ofMillis(500))) {
+                    result.add(record);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static String header(ConsumerRecord<String, String> record, String name) {
+        Header header = record.headers().lastHeader(name);
+        return header == null ? null : new String(header.value(), StandardCharsets.UTF_8);
     }
 
     // ------------------------------------------------------------------------------------------
