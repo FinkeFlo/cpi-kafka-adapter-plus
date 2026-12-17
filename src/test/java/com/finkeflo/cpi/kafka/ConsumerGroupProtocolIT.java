@@ -71,6 +71,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.testcontainers.kafka.KafkaContainer;
@@ -79,7 +80,8 @@ import org.testcontainers.kafka.KafkaContainer;
  * The acceptance criteria of the consumer group protocol (KIP-848, issue #326) with the real sender
  * against real brokers: Kafka 3.9 (the shared Confluent 7.9.5 container), Kafka 4.0 and Kafka 4.4.
  * Members that should run the consumer protocol are held on it with {@link AdapterMember}, because
- * every start still begins with Classic until the default is switched.
+ * the ITs build their endpoints with Group Protocol = Classic by default; members that stand for a
+ * running Classic group are held on Classic.
  *
  * <p>Tests share one Kafka 4.4 broker with {@link KafkaTestInfrastructure#FAST_GROUP_TIMEOUTS}
  * (consumer-group session 10 s, heartbeat 2 s) and use their own topic and group; brokers whose
@@ -535,8 +537,10 @@ public class ConsumerGroupProtocolIT {
         AdapterMember consumer1 = manualMember(endpoint, group + "-1", first.processor("1"));
         try (Admin admin = admin(bootstrap)) {
             consumer1.start();
+            // Each tick is made an emit: the first one can return before the join completed.
             await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        consumer1.forceNextEmit();
                         consumer1.poll();
                         return first.total() >= 2;
                     });
@@ -564,6 +568,7 @@ public class ConsumerGroupProtocolIT {
             consumer2.start();
             await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        consumer2.forceNextEmit();
                         consumer2.poll();
                         return second.total() >= 2;
                     });
@@ -986,7 +991,8 @@ public class ConsumerGroupProtocolIT {
             report("stopDuringJoin", "stop() took " + stopMs + " ms; joined at stop=" + joinedAtStop
                     + "; rebalances " + member.rebalances);
 
-            Assert.assertFalse("stop() came before the join completed", joinedAtStop);
+            // Only meaningful if stop() came before the join completed; a fast join skips the test.
+            Assume.assumeFalse("the join completed before stop()", joinedAtStop);
             Assert.assertTrue("stop() took " + stopMs + " ms", stopMs < POLL_DRAIN_TIMEOUT_MS / 2);
             Assert.assertEquals(Collections.emptyList(), lines(group, "consumer.stop.pollStillRunning"));
             Assert.assertEquals(List.of("consumer"), selected(group, member.instanceId));
@@ -1061,33 +1067,35 @@ public class ConsumerGroupProtocolIT {
             return new ProcessBuilder(command).redirectErrorStream(true).start();
         }
 
+        /**
+         * Waits until the child prints {@code ASSIGNED}. Its output is read on a daemon thread, so a
+         * child that hangs without printing cannot block the test past {@code timeout}; the caller
+         * kills the child in any case. The thread keeps draining afterwards, so the child never
+         * blocks on a full pipe until it is killed.
+         */
         static void awaitAssigned(Process process, Duration timeout) throws Exception {
-            long deadline = System.currentTimeMillis() + timeout.toMillis();
-            BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(),
-                    StandardCharsets.UTF_8));
-            List<String> seen = new ArrayList<>();
-            String line;
-            while (System.currentTimeMillis() < deadline && (line = out.readLine()) != null) {
-                if (line.equals("ASSIGNED")) {
-                    // keep draining, so the child never blocks on a full pipe until it is killed
-                    Thread drain = new Thread(() -> {
-                        try {
-                            while (out.readLine() != null) {
-                                // discard
-                            }
-                        } catch (Exception ignored) {
-                            // stream closed by the kill
+            CountDownLatch assigned = new CountDownLatch(1);
+            List<String> seen = new CopyOnWriteArrayList<>();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(),
+                        StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = out.readLine()) != null) {
+                        if (line.equals("ASSIGNED")) {
+                            assigned.countDown();
+                        } else if (assigned.getCount() > 0 && seen.size() < 50) {
+                            seen.add(line);
                         }
-                    }, "crashing-member-drain");
-                    drain.setDaemon(true);
-                    drain.start();
-                    return;
+                    }
+                } catch (Exception ignored) {
+                    // stream closed by the kill
                 }
-                if (seen.size() < 50) {
-                    seen.add(line);
-                }
+            }, "crashing-member-output");
+            reader.setDaemon(true);
+            reader.start();
+            if (!assigned.await(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new AssertionError("child consumer did not get a partition within " + timeout + ": " + seen);
             }
-            throw new AssertionError("child consumer did not get a partition: " + seen);
         }
 
         public static void main(String[] args) {

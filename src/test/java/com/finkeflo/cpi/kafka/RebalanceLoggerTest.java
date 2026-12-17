@@ -103,7 +103,7 @@ public class RebalanceLoggerTest {
     }
 
     @Test
-    public void onPartitionsAssignedDoesNotInvokeCommitHook() {
+    public void onPartitionsAssignedDoesNotRevokeOrDrop() {
         RecordingHook hook = new RecordingHook();
         ConsumerRebalanceListener listener = new RebalanceLogger("group-A", "topic-A", hook);
 
