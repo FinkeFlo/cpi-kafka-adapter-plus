@@ -501,9 +501,14 @@ Since issue #326 the sender joins its consumer group with the consumer group pro
     upgrade is disabled.": the group is already running on the classic protocol and the broker's
     `group.consumer.migration.policy` is `disabled` or `downgrade`.
 
-  One line per start and node is expected on such a broker. The next start (redeploy, worker
-  restart) tries the consumer protocol again and falls back again. Set **Group Protocol** to
-  *Classic* to skip the attempt.
+  On such a broker every start of the channel, on every node, shows the same sequence:
+  `consumer.groupProtocol.selected` with `groupProtocol=consumer`, a `poll: FAILED` line at ERROR
+  whose `exClass` names the same exception, this `consumer.groupProtocol.fallback` line, and on
+  the next tick `consumer.groupProtocol.selected` with `groupProtocol=classic`. The channel also
+  reports a connection error, which clears with the next successful poll (`connection: OK`). Both
+  are expected. The next start (redeploy, worker restart) tries the consumer protocol again and
+  falls back again. Set **Group Protocol** to *Classic* to skip the attempt, the failed poll and
+  the connection error.
 - `consumer.groupProtocol.stranded`: after a fallback, the classic member is refused with
   `InconsistentGroupProtocolException` because consumer-protocol members still hold the group and
   the broker's `group.consumer.migration.policy` is `disabled` (Kafka 4.2.2 and later). The
