@@ -687,6 +687,8 @@ public class CpiKafkaPlusConsumerTest {
     @Test
     public void consumerPropertiesBuildAKafkaConsumer() throws Exception {
         Properties p = consumerWith(GroupProtocol.CONSUMER).buildConsumerProperties();
+        // Production always runs with a static id; the test JVM may have no member suffix.
+        p.putIfAbsent(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, "protocol-group-0");
         // The consumer protocol rejects the Classic-only keys with a ConfigException; constructing
         // the client validates the whole set without contacting a broker.
         KafkaConsumer<byte[], byte[]> client = new KafkaConsumer<>(p,
