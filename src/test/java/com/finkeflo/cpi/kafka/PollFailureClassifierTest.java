@@ -389,37 +389,39 @@ public class PollFailureClassifierTest {
                 new RuntimeException("unknown")));
     }
 
-    // --- isFencedInstanceIdFailure ---
+    // --- findFencedCause (the fenced checks of the former isFencedInstanceIdFailure) ---
 
     @Test
-    public void testIsFencedInstanceIdFailureWithDirectException() {
-        Assert.assertTrue(PollFailureClassifier.isFencedInstanceIdFailure(
-                new org.apache.kafka.common.errors.FencedInstanceIdException(
-                        "The broker rejected this static consumer since another consumer with the same "
-                                + "group.instance.id has registered with a different member.id.")));
+    public void aDirectFencedInstanceIdIsFenced() {
+        FencedInstanceIdException fenced = new FencedInstanceIdException(
+                "The broker rejected this static consumer since another consumer with the same "
+                        + "group.instance.id has registered with a different member.id.");
+        Assert.assertSame(fenced, PollFailureClassifier.findFencedCause(fenced, GroupProtocol.CLASSIC));
+        assertKind(Kind.FENCED, fenced);
     }
 
     @Test
-    public void testIsFencedInstanceIdFailureWithWrappedCause() {
-        Assert.assertTrue(PollFailureClassifier.isFencedInstanceIdFailure(
-                new RuntimeException("wrapped",
-                        new org.apache.kafka.common.errors.FencedInstanceIdException("fenced"))));
+    public void aWrappedFencedInstanceIdIsFenced() {
+        FencedInstanceIdException fenced = new FencedInstanceIdException("fenced");
+        RuntimeException wrapped = new RuntimeException("wrapped", fenced);
+        Assert.assertSame(fenced, PollFailureClassifier.findFencedCause(wrapped, GroupProtocol.CLASSIC));
+        assertKind(Kind.FENCED, wrapped);
     }
 
     @Test
-    public void testIsFencedInstanceIdFailureFalseForUnrelatedException() {
-        Assert.assertFalse(PollFailureClassifier.isFencedInstanceIdFailure(
-                new RuntimeException("unrelated")));
+    public void anUnrelatedExceptionIsNotFenced() {
+        Assert.assertNull(PollFailureClassifier.findFencedCause(new RuntimeException("unrelated"),
+                GroupProtocol.CONSUMER));
     }
 
     @Test(timeout = 10_000)
-    public void testIsFencedInstanceIdFailureStopsAtASelfCausedThrowable() {
-        Assert.assertFalse(PollFailureClassifier.isFencedInstanceIdFailure(new SelfCausedException()));
+    public void theFencedCheckStopsAtASelfCausedThrowable() {
+        Assert.assertNull(PollFailureClassifier.findFencedCause(new SelfCausedException(), GroupProtocol.CONSUMER));
     }
 
     @Test
-    public void testIsFencedInstanceIdFailureWithNull() {
-        Assert.assertFalse(PollFailureClassifier.isFencedInstanceIdFailure(null));
+    public void aNullFailureIsNotFenced() {
+        Assert.assertNull(PollFailureClassifier.findFencedCause(null, GroupProtocol.CONSUMER));
     }
 
     private static void assertKind(Kind expected, Throwable failure) {

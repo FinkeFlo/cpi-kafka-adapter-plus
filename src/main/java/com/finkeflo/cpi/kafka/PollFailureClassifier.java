@@ -238,18 +238,4 @@ final class PollFailureClassifier {
         String message = t.getMessage();
         return message != null && message.toLowerCase(Locale.ROOT).contains(text);
     }
-
-    /**
-     * Detects a {@link FencedInstanceIdException} anywhere in the cause chain — the broker
-     * rejecting a poll/rebalance because another member already holds this consumer's static
-     * {@code group.instance.id} (KIP-345 conflict, issue #146).
-     */
-    static boolean isFencedInstanceIdFailure(Throwable failure) {
-        for (Throwable current : CauseChain.of(failure)) {
-            if (current instanceof FencedInstanceIdException) {
-                return true;
-            }
-        }
-        return false;
-    }
 }
