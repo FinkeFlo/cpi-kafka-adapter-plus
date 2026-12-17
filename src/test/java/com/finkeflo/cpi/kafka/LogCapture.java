@@ -21,8 +21,12 @@
 package com.finkeflo.cpi.kafka;
 
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /** Captures the slf4j-simple lines a test logs to {@code System.err}. */
 final class LogCapture {
@@ -55,5 +59,73 @@ final class LogCapture {
             }
         }
         return lines.toString();
+    }
+
+    /**
+     * Keeps the lines that contain {@code marker}, from every thread, while still writing everything
+     * to the original {@code System.err}. For integration tests whose adapter logs on the Camel
+     * scheduler threads; tests pick their own lines by a unique value such as the group id.
+     * {@link #close()} restores the original stream.
+     */
+    static Tee tee(String marker) throws Exception {
+        return new Tee(marker);
+    }
+
+    static final class Tee implements AutoCloseable {
+        private final PrintStream original = System.err;
+        private final String marker;
+        private final List<String> lines = new ArrayList<>();
+        private final ByteArrayOutputStream pending = new ByteArrayOutputStream();
+
+        private Tee(String marker) throws Exception {
+            this.marker = marker;
+            OutputStream splitter = new OutputStream() {
+                @Override
+                public void write(int b) {
+                    synchronized (Tee.this) {
+                        original.write(b);
+                        split(b);
+                    }
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) {
+                    synchronized (Tee.this) {
+                        original.write(b, off, len);
+                        for (int i = off; i < off + len; i++) {
+                            split(b[i]);
+                        }
+                    }
+                }
+
+                @Override
+                public void flush() {
+                    original.flush();
+                }
+            };
+            System.setErr(new PrintStream(splitter, true, "UTF-8"));
+        }
+
+        private void split(int b) {
+            if (b == '\n') {
+                String line = new String(pending.toByteArray(), StandardCharsets.UTF_8).replace("\r", "");
+                pending.reset();
+                if (line.contains(marker)) {
+                    lines.add(line);
+                }
+            } else {
+                pending.write(b);
+            }
+        }
+
+        /** The kept lines that contain {@code text}, in the order they were logged. */
+        synchronized List<String> linesWith(String text) {
+            return lines.stream().filter(line -> line.contains(text)).collect(Collectors.toList());
+        }
+
+        @Override
+        public void close() {
+            System.setErr(original);
+        }
     }
 }

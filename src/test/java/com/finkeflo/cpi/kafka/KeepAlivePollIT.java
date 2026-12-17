@@ -29,7 +29,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +42,6 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.MemberDescription;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.TopicPartition;
@@ -213,18 +211,7 @@ public class KeepAlivePollIT {
     }
 
     private CpiKafkaPlusConsumer member(CpiKafkaPlusEndpoint endpoint, String instance) {
-        CpiKafkaPlusConsumer member = new CpiKafkaPlusConsumer(endpoint, exchange -> {}) {
-            @Override
-            Properties buildConsumerProperties() {
-                Properties props = super.buildConsumerProperties();
-                props.put(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, instance);
-                return props;
-            }
-        };
-        member.setInitialDelay(0);
-        member.setDelay(CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(endpoint.getPollingIntervalSeconds()) * 1000);
-        member.setUseFixedDelay(true);
-        return member;
+        return AdapterMember.scheduled(endpoint, instance, exchange -> {});
     }
 
     private static long committed(Admin admin, String group, TopicPartition partition) throws Exception {

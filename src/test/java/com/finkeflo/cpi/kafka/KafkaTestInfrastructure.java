@@ -394,9 +394,16 @@ public final class KafkaTestInfrastructure {
      * Build a standard Camel endpoint URI for integration tests.
      */
     public static String buildEndpointUri(String topic, String groupId, Map<String, String> extraParams) {
+        return buildEndpointUri(getBootstrapServers(), topic, groupId, extraParams);
+    }
+
+    /**
+     * Build a standard Camel endpoint URI for the broker at {@code bootstrap}.
+     */
+    static String buildEndpointUri(String bootstrap, String topic, String groupId, Map<String, String> extraParams) {
         StringBuilder sb = new StringBuilder();
         sb.append("cpi-kafka-plus:").append(topic);
-        sb.append("?bootstrapServers=").append(getBootstrapServers());
+        sb.append("?bootstrapServers=").append(bootstrap);
         sb.append("&groupId=").append(groupId);
         sb.append("&securityProtocol=PLAINTEXT");
         sb.append("&autoOffsetReset=earliest");

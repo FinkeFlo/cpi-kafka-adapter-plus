@@ -698,7 +698,7 @@ public class GroupProtocolCharacterizationIT {
         return container.getBootstrapServers();
     }
 
-    private static Map<String, String> effectiveGroupConfig(String bootstrap) {
+    static Map<String, String> effectiveGroupConfig(String bootstrap) {
         try (Admin admin = admin(bootstrap)) {
             String nodeId = String.valueOf(admin.describeCluster().nodes().get().iterator().next().id());
             ConfigResource resource = new ConfigResource(ConfigResource.Type.BROKER, nodeId);
@@ -716,7 +716,7 @@ public class GroupProtocolCharacterizationIT {
         }
     }
 
-    private static String groupVersion(String bootstrap) {
+    static String groupVersion(String bootstrap) {
         try (Admin admin = admin(bootstrap)) {
             FeatureMetadata features = admin.describeFeatures().featureMetadata().get();
             FinalizedVersionRange range = features.finalizedFeatures().get("group.version");
@@ -727,7 +727,7 @@ public class GroupProtocolCharacterizationIT {
     }
 
     /** Tries SAFE_DOWNGRADE first, then UNSAFE_DOWNGRADE; returns which worked and why the other did not. */
-    private static String downgradeGroupVersionToZero(String bootstrap) throws Exception {
+    static String downgradeGroupVersionToZero(String bootstrap) throws Exception {
         try (Admin admin = admin(bootstrap)) {
             try {
                 admin.updateFeatures(Collections.singletonMap("group.version",

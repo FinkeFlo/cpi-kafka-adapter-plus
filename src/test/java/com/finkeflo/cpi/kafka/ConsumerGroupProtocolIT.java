@@ -1,0 +1,1179 @@
+/*-
+ * #%L
+ * Kafka Adapter Plus
+ * %%
+ * Copyright (C) 2026 Florian Kube
+ * %%
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * #L%
+ */
+package com.finkeflo.cpi.kafka;
+
+import static org.awaitility.Awaitility.await;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import org.apache.camel.Exchange;
+import org.apache.camel.Processor;
+import org.apache.camel.impl.DefaultCamelContext;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.ConsumerGroupDescription;
+import org.apache.kafka.clients.admin.MemberDescription;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.GroupType;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.AfterClass;
+import org.junit.Assert;
+import org.junit.BeforeClass;
+import org.junit.Test;
+import org.testcontainers.kafka.KafkaContainer;
+
+/**
+ * The acceptance criteria of the consumer group protocol (KIP-848, issue #326) with the real sender
+ * against real brokers: Kafka 3.9 (the shared Confluent 7.9.5 container), Kafka 4.0 and Kafka 4.4.
+ * Members that should run the consumer protocol are held on it with {@link AdapterMember}, because
+ * every start still begins with Classic until the default is switched.
+ *
+ * <p>Tests share one Kafka 4.4 broker with {@link KafkaTestInfrastructure#FAST_GROUP_TIMEOUTS}
+ * (consumer-group session 10 s, heartbeat 2 s) and use their own topic and group; brokers whose
+ * configuration differs ({@code group.version=0}, {@code group.consumer.migration.policy=disabled})
+ * are separate. Measurements are printed as lines starting with {@code CONSUMER-PROTOCOL-IT |}.
+ */
+public class ConsumerGroupProtocolIT {
+
+    private static final String DIAG = "[CPI-KAFKA-PLUS-DIAG]";
+    private static final String FALLBACK = "consumer.groupProtocol.fallback";
+    private static final String SELECTED = "consumer.groupProtocol.selected";
+    /** The cooldown line of {@code handleFencedInstanceIdFailure}. */
+    private static final Pattern COOLDOWN = Pattern.compile("Cooling down for (\\d+)ms");
+    /** {@code CpiKafkaPlusConsumer.POLL_DRAIN_TIMEOUT_MS}: how long doStop() waits for a running poll. */
+    private static final long POLL_DRAIN_TIMEOUT_MS = 15_000L;
+
+    private static final Map<String, KafkaContainer> BROKERS = new LinkedHashMap<>();
+    private static DefaultCamelContext ctx;
+    private static LogCapture.Tee log;
+
+    @BeforeClass
+    public static void setUp() throws Exception {
+        KafkaTestInfrastructure.requireDockerAvailable();
+        log = LogCapture.tee(DIAG);
+        ctx = new DefaultCamelContext();
+        ctx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());
+        ctx.start();
+    }
+
+    @AfterClass
+    public static synchronized void tearDown() throws Exception {
+        try {
+            if (ctx != null) {
+                ctx.stop();
+            }
+        } finally {
+            for (KafkaContainer container : BROKERS.values()) {
+                container.stop();
+            }
+            BROKERS.clear();
+            if (log != null) {
+                log.close();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Delivery and commit under the consumer protocol
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    public void twoStaticMembersConsumeAndCommitUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("two");
+        String group = group("two");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
+        produce(bootstrap, topic, 0, "p0", 10);
+        produce(bootstrap, topic, 1, "p1", 10);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember a = consumerMember(endpoint, group + "-a", deliveries.processor("a"));
+        AdapterMember b = consumerMember(endpoint, group + "-b", deliveries.processor("b"));
+        try (Admin admin = admin(bootstrap)) {
+            a.start();
+            b.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 20 && lag(admin, group, topic, 2) == 0);
+            ConsumerGroupDescription description = await().atMost(Duration.ofSeconds(30))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.members().size() == 2);
+            report("twoStaticMembers", "group " + summary(description) + " deliveries " + deliveries.perMember());
+
+            Assert.assertEquals(GroupType.CONSUMER, description.type());
+            Assert.assertEquals(new HashSet<>(List.of(a.instanceId, b.instanceId)), instanceIds(description));
+            Assert.assertEquals(deliveries.toString(), 20, deliveries.total());
+            Assert.assertEquals("every record exactly once", Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertEquals(0, lag(admin, group, topic, 2));
+            Assert.assertEquals(GroupProtocol.CONSUMER, a.currentGroupProtocol());
+            Assert.assertEquals(GroupProtocol.CONSUMER, b.currentGroupProtocol());
+            Assert.assertEquals(List.of("consumer"), selected(group, a.instanceId));
+            Assert.assertEquals(List.of("consumer"), selected(group, b.instanceId));
+        } finally {
+            stopAll(b, a);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Fallback to Classic
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    public void fallsBackAndConsumesOnKafka39() throws Exception {
+        KafkaTestInfrastructure.startKafka();
+        fallsBackAndConsumes("fallsBackAndConsumesOnKafka39", KafkaTestInfrastructure.getBootstrapServers());
+    }
+
+    @Test
+    public void fallsBackWhenGroupVersionIsZero() throws Exception {
+        fallsBackAndConsumes("fallsBackWhenGroupVersionIsZero", broker44GroupVersionZero());
+    }
+
+    private void fallsBackAndConsumes(String test, String bootstrap) throws Exception {
+        String topic = topic("fb");
+        String group = group("fb");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "fb", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember member = consumerMember(endpoint, group + "-m", deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            long startedAt = System.currentTimeMillis();
+            member.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 5 && lag(admin, group, topic, 1) == 0);
+            List<String> fallbacks = lines(group, FALLBACK);
+            report(test, "first delivery after " + (deliveries.firstAt() - startedAt) + " ms, fallback "
+                    + fallbacks + ", group " + summary(describe(admin, group)));
+
+            Assert.assertEquals(GroupProtocol.CLASSIC, member.currentGroupProtocol());
+            Assert.assertEquals(String.join("\n", fallbacks), 1, fallbacks.size());
+            Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains(
+                    "reason='the cluster does not support the consumer group protocol (KIP-848)' "
+                    + "exception=org.apache.kafka.common.errors.UnsupportedVersionException"));
+            Assert.assertEquals(List.of("consumer", "classic"), selected(group, member.instanceId));
+            Assert.assertEquals(5, deliveries.total());
+            Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertEquals(GroupType.CLASSIC, describe(admin, group).type());
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Online migration of a running Classic group
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    public void migrationAllowedKeepsDeliveringAcrossUpgrade() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("upg");
+        String group = group("upg");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
+        produce(bootstrap, topic, 0, "a", 5);
+        produce(bootstrap, topic, 1, "a", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"));
+        AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
+        try (Admin admin = admin(bootstrap)) {
+            classic.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 10 && lag(admin, group, topic, 2) == 0);
+            Assert.assertEquals(GroupType.CLASSIC, describe(admin, group).type());
+
+            long upgradeAt = System.currentTimeMillis();
+            consumer.start();
+            // Records that arrive while the group is converted.
+            produce(bootstrap, topic, 0, "b", 10);
+            produce(bootstrap, topic, 1, "b", 10);
+            ConsumerGroupDescription upgraded = await().atMost(Duration.ofSeconds(60))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.type() == GroupType.CONSUMER
+                            && d.members().size() == 2
+                            && d.members().stream().allMatch(m -> !m.assignment().topicPartitions().isEmpty()));
+            long upgradedAfterMs = System.currentTimeMillis() - upgradeAt;
+            produce(bootstrap, topic, 0, "c", 10);
+            produce(bootstrap, topic, 1, "c", 10);
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 50 && lag(admin, group, topic, 2) == 0);
+            report("migrationAllowed", "both members owning a partition " + upgradedAfterMs + " ms after the "
+                    + "consumer member started; group " + summary(upgraded) + "; deliveries " + deliveries.perMember()
+                    + "; classic " + classic.rebalances + "; consumer " + consumer.rebalances);
+
+            Assert.assertEquals(deliveries.toString(), 50, deliveries.total());
+            Assert.assertEquals("no record delivered twice", Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertEquals("lag", 0, lag(admin, group, topic, 2));
+            Assert.assertTrue(deliveries.perMember().toString(), deliveries.count("consumer") > 0);
+            Assert.assertTrue(deliveries.perMember().toString(), deliveries.count("classic") > 10);
+            Assert.assertEquals(GroupProtocol.CONSUMER, consumer.currentGroupProtocol());
+            Assert.assertEquals(Collections.emptyList(), lines(group, FALLBACK));
+            Assert.assertEquals(Collections.emptyList(), classic.lost);
+        } finally {
+            stopAll(consumer, classic);
+        }
+    }
+
+    @Test
+    public void migrationDeniedFallsBackOn_4_0_And_4_4() throws Exception {
+        migrationDenied(KafkaTestInfrastructure.APACHE_KAFKA_4_0, broker40Disabled());
+        migrationDenied(KafkaTestInfrastructure.APACHE_KAFKA_4_4, broker44Disabled());
+    }
+
+    /**
+     * A member that already joined the Classic group is never the one that falls back: it logs no
+     * fallback, is not rebuilt and keeps consuming, while the new member falls back and joins.
+     */
+    private void migrationDenied(String image, String bootstrap) throws Exception {
+        String topic = topic("deny");
+        String group = group("deny");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
+        produce(bootstrap, topic, 0, "a", 5);
+        produce(bootstrap, topic, 1, "a", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"));
+        AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
+        try (Admin admin = admin(bootstrap)) {
+            classic.start();
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 10 && lag(admin, group, topic, 2) == 0);
+
+            consumer.start();
+            ConsumerGroupDescription joined = await().atMost(Duration.ofSeconds(90))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.members().size() == 2
+                            && d.members().stream().allMatch(m -> !m.assignment().topicPartitions().isEmpty()));
+            produce(bootstrap, topic, 0, "b", 10);
+            produce(bootstrap, topic, 1, "b", 10);
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> deliveries.total() >= 30 && lag(admin, group, topic, 2) == 0);
+            List<String> fallbacks = lines(group, FALLBACK);
+            report("migrationDenied " + image, "group " + summary(joined) + "; fallback " + fallbacks
+                    + "; deliveries " + deliveries.perMember());
+
+            Assert.assertEquals(String.join("\n", fallbacks), 1, fallbacks.size());
+            Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains(
+                    "reason='the broker does not upgrade the classic group to the consumer group protocol' "
+                    + "exception=org.apache.kafka.common.errors.GroupIdNotFoundException"));
+            Assert.assertTrue(fallbacks.get(0), fallbacks.get(0).contains("online upgrade is disabled"));
+            Assert.assertEquals(GroupProtocol.CLASSIC, consumer.currentGroupProtocol());
+            Assert.assertEquals(List.of("consumer", "classic"), selected(group, consumer.instanceId));
+            // The member that was already assigned: one client for the whole test, no fallback.
+            Assert.assertEquals(List.of("classic"), selected(group, classic.instanceId));
+            Assert.assertEquals(GroupType.CLASSIC, joined.type());
+            Assert.assertEquals(deliveries.toString(), 30, deliveries.total());
+            Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
+            Assert.assertTrue(deliveries.perMember().toString(), deliveries.count("consumer") > 0);
+            Assert.assertTrue(deliveries.perMember().toString(), deliveries.count("classic") > 10);
+        } finally {
+            stopAll(consumer, classic);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Handoff and lost partitions
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    public void handoffDuringLongExchangeDoesNotRedeliver() throws Exception {
+        Handoff consumerProtocol = handoff(GroupProtocol.CONSUMER);
+        report("handoff consumer", consumerProtocol.toString());
+        Assert.assertEquals(consumerProtocol.deliveries.toString(), 10, consumerProtocol.deliveries.total());
+        Assert.assertEquals("delivery count per offset", Collections.emptyMap(),
+                consumerProtocol.deliveries.duplicates());
+        Assert.assertEquals("committed offsets", 0, consumerProtocol.lag);
+        Assert.assertEquals(GroupType.CONSUMER, consumerProtocol.groupType);
+        Assert.assertFalse("A gives a partition up by a revoke: " + consumerProtocol.a.rebalances,
+                consumerProtocol.a.revoked.isEmpty());
+        Assert.assertEquals("A loses nothing: " + consumerProtocol.a.rebalances, Collections.emptyList(),
+                consumerProtocol.a.lost);
+        Assert.assertTrue(consumerProtocol.deliveries.perMember().toString(),
+                consumerProtocol.deliveries.count("b") > 0);
+
+        // Reference value only: the same run under Classic.
+        try {
+            report("handoff classic (reference, not asserted)", handoff(GroupProtocol.CLASSIC).toString());
+        } catch (Throwable t) {
+            report("handoff classic (reference, not asserted)", "failed: " + t);
+        }
+    }
+
+    /**
+     * Member A is in a 15 s exchange, longer than the broker's 10 s consumer-group session, with the
+     * adapter's own {@code max.poll.interval.ms}; member B joins meanwhile. The 15 s hold is the
+     * scenario itself, so it is a fixed sleep, not a wait for a condition.
+     */
+    private Handoff handoff(GroupProtocol protocol) throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("handoff");
+        String group = group("handoff");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 2);
+        produce(bootstrap, topic, 0, "r", 5);
+        produce(bootstrap, topic, 1, "r", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Map.of("maxPollRecords", "1"));
+        Handoff result = new Handoff(protocol);
+        CountDownLatch inSlowExchange = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        Processor slow = result.deliveries.processor("a", () -> {
+            if (first.compareAndSet(true, false)) {
+                inSlowExchange.countDown();
+                Thread.sleep(15_000L);
+            }
+        });
+        GroupProtocol forced = protocol == GroupProtocol.CONSUMER ? GroupProtocol.CONSUMER : null;
+        result.a = AdapterMember.scheduled(endpoint, group + "-a", slow, forced, Collections.<String, Object>emptyMap());
+        result.b = AdapterMember.scheduled(endpoint, group + "-b", result.deliveries.processor("b"), forced,
+                Collections.<String, Object>emptyMap());
+        try (Admin admin = admin(bootstrap)) {
+            result.a.start();
+            Assert.assertTrue("A reached the slow exchange", inSlowExchange.await(60, TimeUnit.SECONDS));
+            long bStartedAt = System.currentTimeMillis();
+            result.b.start();
+            await().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> result.deliveries.total() >= 10 && lag(admin, group, topic, 2) == 0);
+            result.bFirstDeliveryAfterMs = result.deliveries.firstAt("b") - bStartedAt;
+            result.lag = lag(admin, group, topic, 2);
+            ConsumerGroupDescription description = describe(admin, group);
+            result.groupType = description.type();
+            result.group = summary(description);
+            return result;
+        } finally {
+            stopAll(result.b, result.a);
+        }
+    }
+
+    private static final class Handoff {
+        final GroupProtocol protocol;
+        final Deliveries deliveries = new Deliveries();
+        AdapterMember a;
+        AdapterMember b;
+        long bFirstDeliveryAfterMs = -1;
+        long lag = -1;
+        GroupType groupType;
+        String group;
+
+        Handoff(GroupProtocol protocol) {
+            this.protocol = protocol;
+        }
+
+        @Override
+        public String toString() {
+            return protocol + ": B's first delivery " + bFirstDeliveryAfterMs + " ms after B started; deliveries "
+                    + deliveries.perMember() + "; duplicates " + deliveries.duplicates() + "; lag " + lag
+                    + "; A " + a.rebalances + "; B " + b.rebalances + "; group " + group;
+        }
+    }
+
+    @Test
+    public void lostPartitionsAreDroppedNotCommitted() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("lost");
+        String group = group("lost");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "r", 5);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Map.of("maxPollRecords", "1"));
+        Deliveries deliveries = new Deliveries();
+        CountDownLatch inSlowExchange = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        Processor slow = deliveries.processor("a", () -> {
+            if (first.compareAndSet(true, false)) {
+                inSlowExchange.countDown();
+                // Held until B has taken the partition over and committed everything, capped.
+                release.await(120, TimeUnit.SECONDS);
+            }
+        });
+        // A small max.poll.interval.ms: A's exchange outlasts it and the client leaves the group.
+        AdapterMember a = AdapterMember.scheduled(endpoint, group + "-a", slow, GroupProtocol.CONSUMER,
+                Map.of(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 6_000));
+        AdapterMember b = consumerMember(endpoint, group + "-b", deliveries.processor("b"));
+        TopicPartition partition = new TopicPartition(topic, 0);
+        List<Long> committedHistory = new CopyOnWriteArrayList<>();
+        AtomicBoolean sampling = new AtomicBoolean(true);
+        Thread sampler = null;
+        try (Admin admin = admin(bootstrap)) {
+            a.start();
+            Assert.assertTrue("A reached the slow exchange", inSlowExchange.await(60, TimeUnit.SECONDS));
+            b.start();
+            sampler = new Thread(() -> {
+                while (sampling.get()) {
+                    try {
+                        committedHistory.add(committed(admin, group).getOrDefault(partition, -1L));
+                        Thread.sleep(200L);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Exception e) {
+                        // a failed sample is no evidence either way
+                    }
+                }
+            }, "lost-sampler");
+            sampler.start();
+            await().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> committed(admin, group).getOrDefault(partition, -1L) == 5L);
+            release.countDown();
+            // A commits the record it held right after the exchange, and its next poll reports the loss.
+            await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(200)).until(() -> !a.lost.isEmpty());
+            // A few more samples after the loss.
+            Thread.sleep(2_000L);
+            sampling.set(false);
+            sampler.join(10_000L);
+            long finalCommitted = committed(admin, group).getOrDefault(partition, -1L);
+            report("lostPartitions", "deliveries " + deliveries.perOffset() + "; A " + a.rebalances + "; B "
+                    + b.rebalances + "; committed samples " + compress(committedHistory) + "; final " + finalCommitted
+                    + "; A's commit lines " + lines(group, "commit"));
+
+            Assert.assertEquals("A's partition is lost, not revoked: " + a.rebalances, List.of(partition),
+                    new ArrayList<>(new HashSet<>(a.lost)));
+            Assert.assertFalse("not revoked: " + a.rebalances, a.revoked.contains(partition));
+            Assert.assertEquals("the new owner gets the held record again", List.of("a", "b"),
+                    deliveries.membersOf(0, 0L));
+            for (long offset = 1; offset < 5; offset++) {
+                Assert.assertEquals("offset " + offset, List.of("b"), deliveries.membersOf(0, offset));
+            }
+            Assert.assertEquals("no stale commit from A", 5L, finalCommitted);
+            assertNonDecreasing(committedHistory);
+        } finally {
+            release.countDown();
+            sampling.set(false);
+            if (sampler != null) {
+                sampler.interrupt();
+            }
+            stopAll(b, a);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Keep-alive polls
+    // ------------------------------------------------------------------------------------------
+
+    /** Counterpart of {@code KeepAlivePollIT.keepAlivePollDoesNotConsumeOrCommit}, ticks on this thread. */
+    @Test
+    public void keepAlivePollsNeitherDeliverNorSkipUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("keepalive");
+        String group = group("keepalive");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        KafkaTestInfrastructure.produceStringMessages(bootstrap, topic, List.of("k1", "k2"), List.of("v1", "v2"));
+        // Long emit interval: after the first emit every further tick is a keep-alive poll.
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Map.of("pollingIntervalSeconds", "3600"));
+
+        Deliveries first = new Deliveries();
+        AdapterMember consumer1 = manualMember(endpoint, group + "-1", first.processor("1"));
+        try (Admin admin = admin(bootstrap)) {
+            consumer1.start();
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> {
+                        consumer1.poll();
+                        return first.total() >= 2;
+                    });
+            Assert.assertEquals("the first emit consumes both records", 2, first.total());
+            Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+
+            // Two records after the emit; the next ticks are keep-alive polls and must not consume them.
+            KafkaTestInfrastructure.produceStringMessages(bootstrap, topic, List.of("k3", "k4"), List.of("v3", "v4"));
+            int[] keepAlivePolls = {0};
+            await().pollDelay(Duration.ZERO).atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> consumer1.poll() == 0 && ++keepAlivePolls[0] >= 6);
+            Assert.assertEquals("a keep-alive poll must not consume records", 2, first.total());
+            Assert.assertEquals(GroupProtocol.CONSUMER, consumer1.currentGroupProtocol());
+        } finally {
+            stopAll(consumer1);
+        }
+
+        // A fresh member of the same group still sees k3/k4: the keep-alive polls neither committed
+        // nor moved the position.
+        Deliveries second = new Deliveries();
+        AdapterMember consumer2 = manualMember(endpoint, group + "-2", second.processor("2"));
+        try {
+            consumer2.start();
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                    .until(() -> {
+                        consumer2.poll();
+                        return second.total() >= 2;
+                    });
+            Assert.assertEquals("the new member sees exactly the 2 records not consumed", List.of("v3", "v4"),
+                    second.values());
+        } finally {
+            stopAll(consumer2);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Restarts with the same static id
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    public void cleanRestartWithSameStaticIdRejoinsWithoutCooldown() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("clean");
+        String group = group("clean");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "a", 3);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        String instanceId = group + "-m";
+        AdapterMember member = consumerMember(endpoint, instanceId, deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            member.start();
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> deliveries.total() >= 3 && lag(admin, group, topic, 1) == 0);
+            Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+
+            // 1) stop() and start() of the same consumer: doStop() closes the client.
+            member.stop();
+            String afterStop = summary(describe(admin, group));
+            produce(bootstrap, topic, 0, "b", 3);
+            int mark = lines(group, "").size();
+            long restartedAt = System.currentTimeMillis();
+            member.start();
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(100))
+                    .until(() -> deliveries.total() >= 6 && lag(admin, group, topic, 1) == 0);
+            long restartMs = deliveries.at(3) - restartedAt;
+            List<String> afterRestart = since(group, mark);
+            ConsumerGroupDescription restarted = describe(admin, group);
+            report("cleanRestart", "after stop: " + afterStop + "; first delivery " + restartMs
+                    + " ms after start(); group " + summary(restarted));
+
+            Assert.assertTrue("first delivery after the restart took " + restartMs + " ms", restartMs < 15_000L);
+            assertNoStaticConflict(afterRestart);
+            Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
+            Assert.assertEquals(GroupType.CONSUMER, restarted.type());
+            Assert.assertEquals(Set.of(instanceId), instanceIds(restarted));
+            member.stop();
+
+            // 2) The rebuild of a reconnect: closeConsumerQuietly() on the polling thread, rebuilt by
+            //    the next tick with the same id (ticks run on this thread to share it with the close).
+            AdapterMember reconnecting = manualMember(endpoint, instanceId, deliveries.processor("m"));
+            try {
+                reconnecting.start();
+                produce(bootstrap, topic, 0, "c", 2);
+                await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(100))
+                        .until(() -> {
+                            reconnecting.poll();
+                            return deliveries.total() >= 8;
+                        });
+                reconnecting.closeForReconnect();
+                produce(bootstrap, topic, 0, "d", 2);
+                int reconnectMark = lines(group, "").size();
+                long rebuiltAt = System.currentTimeMillis();
+                await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(100))
+                        .until(() -> {
+                            reconnecting.poll();
+                            return deliveries.total() >= 10;
+                        });
+                long rebuildMs = deliveries.at(8) - rebuiltAt;
+                ConsumerGroupDescription rebuilt = describe(admin, group);
+                report("cleanRestart", "reconnect rebuild: first delivery " + rebuildMs + " ms after "
+                        + "closeConsumerQuietly(); group " + summary(rebuilt));
+
+                Assert.assertTrue("first delivery after the rebuild took " + rebuildMs + " ms", rebuildMs < 15_000L);
+                assertNoStaticConflict(since(group, reconnectMark));
+                Assert.assertEquals(Set.of(instanceId), instanceIds(rebuilt));
+            } finally {
+                stopAll(reconnecting);
+            }
+            Assert.assertEquals(deliveries.toString(), 10, deliveries.total());
+            Assert.assertEquals(Collections.emptyMap(), deliveries.duplicates());
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    @Test
+    public void uncleanRestartWithSameStaticIdIsBounded() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("unclean");
+        String group = group("unclean");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        produce(bootstrap, topic, 0, "r", 3);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        Deliveries deliveries = new Deliveries();
+        String instanceId = group + "-m";
+        AdapterMember member = consumerMember(endpoint, instanceId, deliveries.processor("m"));
+        try (Admin admin = admin(bootstrap)) {
+            // The old incarnation: a client with the adapter's own consumer-protocol properties in a child
+            // JVM that is killed, as a crashed node is: no leave heartbeat, no heartbeat at all. A close
+            // in this JVM is no substitute, not even with CloseOptions REMAIN_IN_GROUP: a static member
+            // then still sends its temporary leave (epoch -2), and the next incarnation takes over at once.
+            Properties props = member.buildConsumerProperties();
+            Assert.assertEquals("consumer", props.get(ConsumerConfig.GROUP_PROTOCOL_CONFIG));
+            Process old = CrashingMember.start(props, topic);
+            try {
+                CrashingMember.awaitAssigned(old, Duration.ofSeconds(60));
+            } finally {
+                old.destroyForcibly().waitFor(30, TimeUnit.SECONDS);
+            }
+            ConsumerGroupDescription orphaned = describe(admin, group);
+            Assert.assertEquals("the old incarnation is still registered: " + summary(orphaned),
+                    Set.of(instanceId), instanceIds(orphaned));
+            Assert.assertTrue("and not as a temporary leave: " + summary(orphaned),
+                    orphaned.members().iterator().next().memberEpoch().orElse(-1) > 0);
+
+            int mark = lines(group, "").size();
+            long startedAt = System.currentTimeMillis();
+            member.start();
+            await().atMost(Duration.ofSeconds(120)).pollInterval(Duration.ofMillis(200))
+                    .until(() -> deliveries.total() >= 3);
+            long tookMs = deliveries.firstAt() - startedAt;
+            List<String> cooldowns = since(group, mark).stream().filter(l -> COOLDOWN.matcher(l).find())
+                    .collect(Collectors.toList());
+            report("uncleanRestart", "group after the old incarnation went away: " + summary(orphaned)
+                    + "; first delivery " + tookMs + " ms after start(); cooldown lines " + cooldowns);
+
+            Assert.assertEquals(String.join("\n", cooldowns), 1, cooldowns.size());
+            Assert.assertTrue(cooldowns.get(0), cooldowns.get(0).contains("UnreleasedInstanceIdException"));
+            Matcher matcher = COOLDOWN.matcher(cooldowns.get(0));
+            Assert.assertTrue(matcher.find());
+            long cooldownMs = Long.parseLong(matcher.group(1));
+            Assert.assertTrue("cooldown " + cooldownMs + " ms", cooldownMs >= 50_000L && cooldownMs <= 60_000L);
+            Assert.assertTrue("first delivery " + tookMs + " ms after start, cooldown " + cooldownMs + " ms",
+                    tookMs <= cooldownMs + 15_000L);
+            Assert.assertEquals(GroupProtocol.CONSUMER, member.currentGroupProtocol());
+            Assert.assertEquals(GroupType.CONSUMER, describe(admin, group).type());
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Stop and join
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * stop() while the first poll is still joining returns quickly: the wakeup ends the poll at once,
+     * well before its {@code batchTimeout} (30 s) and the 15 s doStop() waits for a running poll.
+     */
+    @Test
+    public void stopDuringConsumerProtocolJoinReturns() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("stopjoin");
+        String group = group("stopjoin");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Map.of("batchTimeout", "30000"));
+        AdapterMember member = consumerMember(endpoint, group + "-m", exchange -> { });
+        try {
+            member.start();
+            await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(1))
+                    .until(() -> member.client() != null);
+            boolean joinedAtStop = member.joinedOnce();
+            long stopAt = System.currentTimeMillis();
+            member.stop();
+            long stopMs = System.currentTimeMillis() - stopAt;
+            report("stopDuringJoin", "stop() took " + stopMs + " ms; joined at stop=" + joinedAtStop
+                    + "; rebalances " + member.rebalances);
+
+            Assert.assertFalse("stop() came before the join completed", joinedAtStop);
+            Assert.assertTrue("stop() took " + stopMs + " ms", stopMs < POLL_DRAIN_TIMEOUT_MS / 2);
+            Assert.assertEquals(Collections.emptyList(), lines(group, "consumer.stop.pollStillRunning"));
+            Assert.assertEquals(List.of("consumer"), selected(group, member.instanceId));
+        } finally {
+            stopAll(member);
+        }
+    }
+
+    @Test
+    public void idleMemberCountsAsJoinedUnderConsumerProtocol() throws Exception {
+        String bootstrap = broker44();
+        String topic = topic("idle");
+        String group = group("idle");
+        KafkaTestInfrastructure.createTopic(bootstrap, topic, 1);
+        CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
+        AdapterMember a = consumerMember(endpoint, group + "-a", exchange -> { });
+        AdapterMember b = consumerMember(endpoint, group + "-b", exchange -> { });
+        try (Admin admin = admin(bootstrap)) {
+            a.start();
+            b.start();
+            ConsumerGroupDescription description = await().atMost(Duration.ofSeconds(60))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> describe(admin, group), d -> d.type() == GroupType.CONSUMER
+                            && d.members().size() == 2 && partitionCounts(d).equals(List.of(0, 1)));
+            AdapterMember idle = memberWithout(description, a, b);
+            AdapterMember owner = idle == a ? b : a;
+            boolean joined;
+            try {
+                await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(200))
+                        .until(() -> idle.joinedOnce() && owner.joinedOnce());
+                joined = true;
+            } catch (org.awaitility.core.ConditionTimeoutException e) {
+                joined = false;
+            }
+            report("idleMember", "group " + summary(description) + "; idle " + idle.instanceId + " joinedOnce="
+                    + idle.joinedOnce() + " rebalances " + idle.rebalances + "; owner joinedOnce=" + owner.joinedOnce()
+                    + " rebalances " + owner.rebalances);
+
+            Assert.assertTrue("the member with the partition joined", owner.joinedOnce());
+            Assert.assertTrue("the idle member counts as joined: " + idle.rebalances, joined);
+            Assert.assertTrue("its assignment callback ran with an empty set: " + idle.rebalances,
+                    idle.assigned.stream().anyMatch(partitions -> partitions.isEmpty()));
+        } finally {
+            stopAll(b, a);
+        }
+    }
+
+    /**
+     * A consumer in a child JVM, polling until it is killed. Prints {@code ASSIGNED} once it owns a
+     * partition. Its properties come as {@code key=value} arguments after the topic.
+     */
+    public static final class CrashingMember {
+
+        private CrashingMember() {
+        }
+
+        static Process start(Properties props, String topic) throws Exception {
+            List<String> command = new ArrayList<>();
+            command.add(Paths.get(System.getProperty("java.home"), "bin", "java").toString());
+            command.add("-cp");
+            command.add(System.getProperty("java.class.path"));
+            command.add(CrashingMember.class.getName());
+            command.add(topic);
+            for (String name : props.stringPropertyNames()) {
+                command.add(name + "=" + props.getProperty(name));
+            }
+            for (Map.Entry<Object, Object> entry : props.entrySet()) {
+                if (!(entry.getValue() instanceof String)) {
+                    command.add(entry.getKey() + "=" + entry.getValue());
+                }
+            }
+            return new ProcessBuilder(command).redirectErrorStream(true).start();
+        }
+
+        static void awaitAssigned(Process process, Duration timeout) throws Exception {
+            long deadline = System.currentTimeMillis() + timeout.toMillis();
+            BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(),
+                    StandardCharsets.UTF_8));
+            List<String> seen = new ArrayList<>();
+            String line;
+            while (System.currentTimeMillis() < deadline && (line = out.readLine()) != null) {
+                if (line.equals("ASSIGNED")) {
+                    // keep draining, so the child never blocks on a full pipe until it is killed
+                    Thread drain = new Thread(() -> {
+                        try {
+                            while (out.readLine() != null) {
+                                // discard
+                            }
+                        } catch (Exception ignored) {
+                            // stream closed by the kill
+                        }
+                    }, "crashing-member-drain");
+                    drain.setDaemon(true);
+                    drain.start();
+                    return;
+                }
+                if (seen.size() < 50) {
+                    seen.add(line);
+                }
+            }
+            throw new AssertionError("child consumer did not get a partition: " + seen);
+        }
+
+        public static void main(String[] args) {
+            Properties props = new Properties();
+            for (int i = 1; i < args.length; i++) {
+                int eq = args[i].indexOf('=');
+                props.put(args[i].substring(0, eq), args[i].substring(eq + 1));
+            }
+            KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(props, new ByteArrayDeserializer(),
+                    new ByteArrayDeserializer());
+            consumer.subscribe(List.of(args[0]));
+            boolean announced = false;
+            while (true) {
+                consumer.poll(Duration.ofMillis(200));
+                if (!announced && !consumer.assignment().isEmpty()) {
+                    System.out.println("ASSIGNED");
+                    System.out.flush();
+                    announced = true;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Brokers
+    // ------------------------------------------------------------------------------------------
+
+    private static String broker44() {
+        return broker("4.4-bidirectional", KafkaTestInfrastructure.APACHE_KAFKA_4_4, null, false);
+    }
+
+    private static String broker40Disabled() {
+        return broker("4.0-disabled", KafkaTestInfrastructure.APACHE_KAFKA_4_0, "disabled", false);
+    }
+
+    private static String broker44Disabled() {
+        return broker("4.4-disabled", KafkaTestInfrastructure.APACHE_KAFKA_4_4, "disabled", false);
+    }
+
+    private static String broker44GroupVersionZero() {
+        return broker("4.4-group.version=0", KafkaTestInfrastructure.APACHE_KAFKA_4_4, null, true);
+    }
+
+    /**
+     * Starts (once) a broker with {@link KafkaTestInfrastructure#FAST_GROUP_TIMEOUTS} and checks the
+     * configuration it really runs with.
+     */
+    private static synchronized String broker(String key, String image, String migrationPolicy,
+            boolean groupVersionZero) {
+        KafkaContainer container = BROKERS.get(key);
+        if (container == null) {
+            Map<String, String> env = new HashMap<>(KafkaTestInfrastructure.FAST_GROUP_TIMEOUTS);
+            if (migrationPolicy != null) {
+                env.put("KAFKA_GROUP_CONSUMER_MIGRATION_POLICY", migrationPolicy);
+            }
+            container = KafkaTestInfrastructure.startKraftBroker(image, env);
+            BROKERS.put(key, container);
+            String bootstrap = container.getBootstrapServers();
+            Map<String, String> effective = GroupProtocolCharacterizationIT.effectiveGroupConfig(bootstrap);
+            Assert.assertEquals(migrationPolicy == null ? "bidirectional" : migrationPolicy,
+                    effective.get("group.consumer.migration.policy"));
+            Assert.assertEquals("10000", effective.get("group.consumer.session.timeout.ms"));
+            if (groupVersionZero) {
+                try {
+                    GroupProtocolCharacterizationIT.downgradeGroupVersionToZero(bootstrap);
+                } catch (Exception e) {
+                    throw new IllegalStateException("group.version downgrade failed", e);
+                }
+                await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                        .until(() -> "absent".equals(GroupProtocolCharacterizationIT.groupVersion(bootstrap)));
+            }
+            report("broker", key + " " + image + " effective " + effective + " group.version="
+                    + GroupProtocolCharacterizationIT.groupVersion(bootstrap));
+        }
+        return container.getBootstrapServers();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Members and endpoints
+    // ------------------------------------------------------------------------------------------
+
+    /** Single records, an emit every second, short polls; {@code extra} overrides these. */
+    private static CpiKafkaPlusEndpoint endpoint(String bootstrap, String topic, String group,
+            Map<String, String> extra) {
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("batchMode", "false");
+        params.put("commitStrategy", "BATCH_COMPLETE");
+        params.put("pollingIntervalSeconds", "1");
+        params.put("batchTimeout", "1000");
+        params.putAll(extra);
+        return (CpiKafkaPlusEndpoint) ctx.getEndpoint(
+                KafkaTestInfrastructure.buildEndpointUri(bootstrap, topic, group, params));
+    }
+
+    private static AdapterMember consumerMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
+            Processor processor) {
+        return AdapterMember.scheduled(endpoint, instanceId, processor, GroupProtocol.CONSUMER,
+                Collections.<String, Object>emptyMap());
+    }
+
+    /** A consumer-protocol member without a scheduler: the test calls {@code poll()} itself. */
+    private static AdapterMember manualMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
+            Processor processor) {
+        AdapterMember member = new AdapterMember(endpoint, instanceId, processor, GroupProtocol.CONSUMER,
+                Collections.<String, Object>emptyMap());
+        member.setStartScheduler(false);
+        return member;
+    }
+
+    private static void stopAll(AdapterMember... members) {
+        for (AdapterMember member : members) {
+            try {
+                member.stop();
+            } catch (Exception e) {
+                report("stop", member.instanceId + " failed to stop: " + e);
+            }
+        }
+    }
+
+    private static AdapterMember memberWithout(ConsumerGroupDescription description, AdapterMember... members) {
+        for (MemberDescription m : description.members()) {
+            if (m.assignment().topicPartitions().isEmpty()) {
+                for (AdapterMember member : members) {
+                    if (m.groupInstanceId().orElse("").equals(member.instanceId)) {
+                        return member;
+                    }
+                }
+            }
+        }
+        throw new AssertionError("no idle member in " + summary(description));
+    }
+
+    /** What the processor of each member saw. */
+    private static final class Deliveries {
+        private final List<Delivery> all = new CopyOnWriteArrayList<>();
+
+        interface Hook {
+            void run() throws Exception;
+        }
+
+        Processor processor(String member) {
+            return processor(member, () -> { });
+        }
+
+        Processor processor(String member, Hook hook) {
+            return exchange -> {
+                all.add(new Delivery(member, exchange));
+                hook.run();
+            };
+        }
+
+        int total() {
+            return all.size();
+        }
+
+        long count(String member) {
+            return all.stream().filter(d -> d.member.equals(member)).count();
+        }
+
+        long firstAt() {
+            return all.get(0).atMs;
+        }
+
+        long firstAt(String member) {
+            return all.stream().filter(d -> d.member.equals(member)).findFirst().map(d -> d.atMs).orElse(-1L);
+        }
+
+        /** When the {@code index}-th delivery (0-based) happened. */
+        long at(int index) {
+            return all.get(index).atMs;
+        }
+
+        List<String> values() {
+            return all.stream().map(d -> d.value).collect(Collectors.toList());
+        }
+
+        List<String> membersOf(int partition, long offset) {
+            return all.stream().filter(d -> d.partition == partition && d.offset == offset).map(d -> d.member)
+                    .collect(Collectors.toList());
+        }
+
+        Map<String, List<String>> perOffset() {
+            Map<String, List<String>> result = new TreeMap<>();
+            for (Delivery d : all) {
+                result.computeIfAbsent(d.partition + "@" + d.offset, k -> new ArrayList<>()).add(d.member);
+            }
+            return result;
+        }
+
+        /** Offsets delivered more than once, with the members that got them. */
+        Map<String, List<String>> duplicates() {
+            Map<String, List<String>> result = new TreeMap<>(perOffset());
+            result.values().removeIf(members -> members.size() < 2);
+            return result;
+        }
+
+        Map<String, Long> perMember() {
+            return all.stream().collect(Collectors.groupingBy(d -> d.member, TreeMap::new, Collectors.counting()));
+        }
+
+        @Override
+        public String toString() {
+            return perOffset().toString();
+        }
+    }
+
+    private static final class Delivery {
+        final String member;
+        final int partition;
+        final long offset;
+        final String value;
+        final long atMs = System.currentTimeMillis();
+
+        Delivery(String member, Exchange exchange) {
+            this.member = member;
+            this.partition = exchange.getIn().getHeader("CpiKafkaPlusPartition", Integer.class);
+            this.offset = exchange.getIn().getHeader("CpiKafkaPlusOffset", Long.class);
+            this.value = exchange.getIn().getBody(String.class);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Broker-side state
+    // ------------------------------------------------------------------------------------------
+
+    private static Admin admin(String bootstrap) {
+        Properties props = new Properties();
+        props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        props.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 30_000);
+        return Admin.create(props);
+    }
+
+    private static ConsumerGroupDescription describe(Admin admin, String group) throws Exception {
+        return admin.describeConsumerGroups(List.of(group)).describedGroups().get(group).get(10, TimeUnit.SECONDS);
+    }
+
+    private static Map<TopicPartition, Long> committed(Admin admin, String group) throws Exception {
+        Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets(group)
+                .partitionsToOffsetAndMetadata().get(10, TimeUnit.SECONDS);
+        Map<TopicPartition, Long> result = new HashMap<>();
+        offsets.forEach((tp, om) -> {
+            if (om != null) {
+                result.put(tp, om.offset());
+            }
+        });
+        return result;
+    }
+
+    /** Sum over all partitions of log end offset minus committed offset (uncommitted counts fully). */
+    private static long lag(Admin admin, String group, String topic, int partitions) throws Exception {
+        Map<TopicPartition, OffsetSpec> request = new HashMap<>();
+        for (int p = 0; p < partitions; p++) {
+            request.put(new TopicPartition(topic, p), OffsetSpec.latest());
+        }
+        Map<TopicPartition, Long> committed = committed(admin, group);
+        long lag = 0;
+        for (Map.Entry<TopicPartition, org.apache.kafka.clients.admin.ListOffsetsResult.ListOffsetsResultInfo> end
+                : admin.listOffsets(request).all().get(10, TimeUnit.SECONDS).entrySet()) {
+            lag += end.getValue().offset() - committed.getOrDefault(end.getKey(), 0L);
+        }
+        return lag;
+    }
+
+    private static Set<String> instanceIds(ConsumerGroupDescription description) {
+        return description.members().stream().map(m -> m.groupInstanceId().orElse("-")).collect(Collectors.toSet());
+    }
+
+    private static List<Integer> partitionCounts(ConsumerGroupDescription description) {
+        return description.members().stream().map(m -> m.assignment().topicPartitions().size()).sorted()
+                .collect(Collectors.toList());
+    }
+
+    private static String summary(ConsumerGroupDescription description) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("type=").append(description.type()).append(" state=").append(description.groupState())
+                .append(" members=[");
+        for (MemberDescription member : description.members()) {
+            sb.append(member.groupInstanceId().orElse("-"))
+                    .append("{epoch=").append(member.memberEpoch().map(String::valueOf).orElse("?"))
+                    .append(", partitions=").append(member.assignment().topicPartitions()).append("} ");
+        }
+        return sb.append("]").toString();
+    }
+
+    private static void produce(String bootstrap, String topic, int partition, String prefix, int count) {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(props)) {
+            for (int i = 0; i < count; i++) {
+                producer.send(new ProducerRecord<>(topic, partition, prefix + "-k" + i, prefix + "-v" + i)).get();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("produce failed", e);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Log lines
+    // ------------------------------------------------------------------------------------------
+
+    /** The adapter's diagnostic lines of {@code group} that contain {@code text}. */
+    private static List<String> lines(String group, String text) {
+        return log.linesWith(group).stream().filter(l -> l.contains(text)).collect(Collectors.toList());
+    }
+
+    private static List<String> since(String group, int mark) {
+        List<String> all = lines(group, "");
+        return all.subList(mark, all.size());
+    }
+
+    /** The {@code groupProtocol} of every consumer build of {@code instanceId}, in order. */
+    private static List<String> selected(String group, String instanceId) {
+        Pattern protocol = Pattern.compile("groupProtocol=(\\w+) groupInstanceId=" + Pattern.quote(instanceId) + "$");
+        List<String> result = new ArrayList<>();
+        for (String line : lines(group, SELECTED)) {
+            Matcher matcher = protocol.matcher(line);
+            if (matcher.find()) {
+                result.add(matcher.group(1));
+            }
+        }
+        return result;
+    }
+
+    private static void assertNoStaticConflict(List<String> lines) {
+        for (String line : lines) {
+            Assert.assertFalse(line, line.contains("UnreleasedInstanceIdException"));
+            Assert.assertFalse(line, line.contains("FencedInstanceIdException"));
+            Assert.assertFalse(line, COOLDOWN.matcher(line).find());
+        }
+    }
+
+    private static void assertNonDecreasing(List<Long> samples) {
+        for (int i = 1; i < samples.size(); i++) {
+            Assert.assertTrue("committed offset moved back: " + compress(samples),
+                    samples.get(i) >= samples.get(i - 1));
+        }
+    }
+
+    /** {@code [-1, -1, 5, 5]} as {@code [-1x2, 5x2]}. */
+    private static String compress(List<Long> samples) {
+        List<String> runs = new ArrayList<>();
+        for (int i = 0; i < samples.size();) {
+            int j = i;
+            while (j < samples.size() && samples.get(j).equals(samples.get(i))) {
+                j++;
+            }
+            runs.add(samples.get(i) + "x" + (j - i));
+            i = j;
+        }
+        return runs.toString();
+    }
+
+    private static String topic(String scenario) {
+        return "it-cgp-" + scenario + "-" + System.nanoTime();
+    }
+
+    private static String group(String scenario) {
+        return "grp-cgp-" + scenario + "-" + System.nanoTime();
+    }
+
+    private static void report(String test, String text) {
+        System.out.println("CONSUMER-PROTOCOL-IT | " + test + " | " + text);
+    }
+}
