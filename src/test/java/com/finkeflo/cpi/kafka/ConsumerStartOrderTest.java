@@ -69,6 +69,7 @@ public class ConsumerStartOrderTest {
         e.setDlqEnabled(false);   // Error Handling is checked only without a DLQ; switched on below
         e.setDlqTopic(" ");
         e.setGroupId(" ");
+        e.setGroupProtocol("KIP848");
         e.setCommitStrategy("MANUAL");
         e.setMaxPollRecords(0);
         e.setFetchMinBytes(-1);
@@ -102,6 +103,9 @@ public class ConsumerStartOrderTest {
         assertRejected(e, "'Consumer Group ID' (groupId) must not be empty, got: ' '. The consumer cannot join a "
                 + "consumer group without it.");
         e.setGroupId("g");
+        assertRejected(e, "'Group Protocol' (groupProtocol) must be AUTO (Automatic) or CLASSIC (Classic), got: "
+                + "'KIP848'");
+        e.setGroupProtocol("CLASSIC");
         assertRejected(e, "'Offset Commit Strategy' (commitStrategy) must be BATCH_COMPLETE or AUTO, got: "
                 + "'MANUAL'. Any other value never commits an offset, so every message would be delivered "
                 + "again on every restart and rebalance.");

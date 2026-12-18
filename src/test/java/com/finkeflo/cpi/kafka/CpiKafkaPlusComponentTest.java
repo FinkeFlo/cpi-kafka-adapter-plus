@@ -105,6 +105,7 @@ public class CpiKafkaPlusComponentTest {
         Assert.assertFalse(endpoint.isStreamingMode());
         Assert.assertFalse(endpoint.isDrainEnabled());
         Assert.assertEquals(0, endpoint.getMinBacklogToDrain());
+        Assert.assertEquals("AUTO", endpoint.getGroupProtocol());
         Assert.assertEquals("SASL_SSL", endpoint.getSecurityProtocol());
         Assert.assertEquals("PLAIN", endpoint.getSaslMechanism());
         Assert.assertNull(endpoint.getSslKeystoreAlias());

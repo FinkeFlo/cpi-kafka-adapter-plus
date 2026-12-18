@@ -103,7 +103,7 @@ public class RebalanceLoggerTest {
     }
 
     @Test
-    public void onPartitionsAssignedDoesNotInvokeCommitHook() {
+    public void onPartitionsAssignedDoesNotRevokeOrDrop() {
         RecordingHook hook = new RecordingHook();
         ConsumerRebalanceListener listener = new RebalanceLogger("group-A", "topic-A", hook);
 
@@ -111,6 +111,20 @@ public class RebalanceLoggerTest {
 
         assertNull(hook.revoked);
         assertNull(hook.lost);
+    }
+
+    /** A member that joined without partitions (an idle member on a 1-partition topic) has joined too (#326). */
+    @Test
+    public void onPartitionsAssignedPassesEvenAnEmptyAssignmentToTheHook() {
+        RecordingHook hook = new RecordingHook();
+        ConsumerRebalanceListener listener = new RebalanceLogger("group-A", "topic-A", hook);
+
+        listener.onPartitionsAssigned(Collections.emptyList());
+        assertEquals(Collections.emptyList(), hook.assigned);
+
+        List<TopicPartition> assigned = Collections.singletonList(new TopicPartition("topic-A", 0));
+        listener.onPartitionsAssigned(assigned);
+        assertEquals(assigned, hook.assigned);
     }
 
     @Test
@@ -128,6 +142,12 @@ public class RebalanceLoggerTest {
     private static final class RecordingHook implements RebalanceLogger.RebalanceCommitHook {
         private Collection<TopicPartition> revoked;
         private Collection<TopicPartition> lost;
+        private Collection<TopicPartition> assigned;
+
+        @Override
+        public void onAssigned(Collection<TopicPartition> partitions) {
+            this.assigned = partitions;
+        }
 
         @Override
         public void onRevoked(Collection<TopicPartition> partitions) {

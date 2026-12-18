@@ -405,11 +405,21 @@ and both counters restart afterwards — the line therefore appears once per rec
 failed poll, and seeing it repeat at a steady cadence means the outage is ongoing rather than that
 the adapter is thrashing. The individual poll failures are logged separately with the cause.
 
+The line also names the `groupProtocol` the consumer was built with. If it says `consumer` and the
+consumer has not joined its group yet, it ends with a hint that **Group Protocol** = *Classic* forces
+the channel onto the classic protocol: see
+[The consumer group protocol (KIP-848)](#the-consumer-group-protocol-kip-848).
+
 ### Consumer rejoins about every minute and lag does not fall
 
 Check the group state, member IDs and committed offsets across several cycles. If the group
 repeatedly rebalances and offsets stay put, a Classic join may be timing out before the adapter
 receives an assignment. The usual assignment and revocation lines can be absent.
+
+This section applies to a consumer on the classic protocol: **Group Protocol** = *Classic*, or after
+a fallback (`consumer.groupProtocol.fallback`). Under the consumer group protocol, which is the
+default since issue #326, the client sends the heartbeats from its own background thread and the
+broker assigns the partitions; the session timeout is the broker's `group.consumer.session.timeout.ms` (default 45 s), not 30 seconds.
 
 Older versions could wait 60 seconds after a scheduled poll returned with a join pending, longer
 than the 30-second session timeout. **Workaround:** set **Polling Interval (Seconds)** to 10 or
@@ -454,11 +464,111 @@ doubling with each further fencing up to 2 minutes, and back to 40 seconds after
 Meanwhile the channel reports a connection error. When it rejoins, it fences the other consumer in
 turn, so the two take turns and both stall.
 
+Under the consumer group protocol the same conflict shows up as `poll: UnreleasedInstanceIdException`
+(the id is still owned by another member) or `FencedInstanceIdException`, and as
+`GroupIdNotFoundException` "Group <g> is not a consumer group." when a classic member with the same
+id took the group back. The two consumers no longer take turns: the one that holds the id keeps
+consuming, and the second is refused with `UnreleasedInstanceIdException` after every cooldown for as
+long as the first one runs. The cooldown starts at 50 seconds plus up to 10 seconds, since the broker
+holds the old member for its `group.consumer.session.timeout.ms` (default 45 s), and doubles up to
+2 minutes as above. A single such line after a worker restart is expected: see
+[The consumer group protocol (KIP-848)](#the-consumer-group-protocol-kip-848).
+
 Give each integration flow and each tenant its own **Consumer Group ID**, for example
 `cpi-order-consumer-dev`, `-qas` and `-prod`. A new group ID starts without committed offsets, so
 **Auto Offset Reset** decides where it begins. Transactional receivers have the same problem with
 **Transactional ID Prefix**: two channels with the same prefix that write the same topic fence each
 other's transactions (`ProducerFencedException`, error code `KP-TXN-001`).
+
+### The consumer group protocol (KIP-848)
+
+Since issue #326 the sender joins its consumer group with the consumer group protocol
+(`group.protocol=consumer`) unless **Group Protocol** (`groupProtocol`, metadata version 1.7) is
+*Classic*. The broker assigns the partitions and owns the session and heartbeat timing
+(`group.consumer.session.timeout.ms`, default 45 s); the adapter's CooperativeSticky assignor,
+30-second session and 10-second heartbeat apply to the classic protocol only. These
+`[CPI-KAFKA-PLUS-DIAG]` events tell which protocol a consumer uses:
+
+- `consumer.groupProtocol.selected`: written for every consumer build, with `topic`, `groupId`,
+  `groupProtocol` (`consumer` or `classic`) and `groupInstanceId`. A start normally writes one;
+  a fallback, a reconnect or a rebuild after `consumer.groupProtocol.clientFailed` writes
+  another. While the client cannot be created at all, the repeated attempts log it only at the
+  cadence of `consumer.init.failed`.
+- `consumer.groupProtocol.fallback`: the broker could not take the consumer under the consumer
+  protocol before it joined, so it is rebuilt on the classic protocol for the rest of this start,
+  without a cooldown. `reason`, `exception` and `message` say why:
+  - `UnsupportedVersionException` ("The cluster does not support the new CONSUMER group
+    protocol..."): the broker does not support KIP-848 (for example Kafka 3.9) or has the feature
+    `group.version` at 0;
+  - `GroupIdNotFoundException` "Cannot upgrade classic group <g> to consumer group because ...": the
+    group is already running on the classic protocol and the broker refuses to upgrade it. The rest
+    of the message says why: "online upgrade is disabled" (the broker's
+    `group.consumer.migration.policy` is `disabled`), "the group size exceeds the consumer group
+    maximum size" (the classic group has more members than `group.consumer.max.size`), "the group
+    does not use the consumer embedded protocol", "the embedded consumer protocol is malformed" or
+    "an unsupported custom assignor is in use".
+
+  On such a broker every start of the channel, on every node, shows the same sequence:
+  `consumer.groupProtocol.selected` with `groupProtocol=consumer`, this `consumer.groupProtocol.fallback`
+  line, and on the next tick `consumer.groupProtocol.selected` with `groupProtocol=classic`. The
+  fallback writes no `poll: FAILED` line and reports no connection error: the channel's connection
+  status in the CPI monitor turns OK with the first successful poll on the classic protocol. Only
+  the Kafka client itself logs the refused heartbeat and its fatal state at ERROR, under its own
+  `org.apache.kafka.clients.consumer.internals` loggers. This is expected. The next start (redeploy, worker restart) tries the consumer protocol again and falls
+  back again. Set **Group Protocol** to *Classic* to skip the attempt.
+- `consumer.groupProtocol.clientFailed`: under the consumer protocol, the broker answered the
+  group heartbeat with an error the client cannot recover from, for example
+  `GroupIdNotFoundException` "Consumer group <g> not found." after the group was deleted,
+  `GroupMaxSizeReachedException` for a full group, or an error code the client does not know. Such a
+  client returns no records from then on without failing again, so the adapter closes it at once
+  and builds a new one on the next poll (another `consumer.groupProtocol.selected`), which joins
+  the group again; the channel reports a connection error until the new client has joined and
+  polled. `exception` and `message` give the broker's answer, and before the first join `action`
+  adds that **Group Protocol** = *Classic* forces the classic protocol. The emit poll writes a
+  `poll: FAILED` line before it. If the new client fails too, the cause persists, and the adapter
+  backs off: the next rebuild waits 10 s, and every further failure doubles the wait up to
+  2 minutes (plus up to 2 s jitter), until a rebuilt client joins. `attempt` counts the failures in
+  a row and `nextRebuildInMs` gives the wait (0 for the immediate first rebuild). The line, and
+  the `consumer.groupProtocol.selected` line of the rebuild after it, repeat at most every
+  5 minutes, with `rebuildsNotLogged` counting the rebuilds in between. A restart of the channel
+  ends the backoff.
+- `consumer.groupProtocol.stranded`: after a fallback, the classic member is refused with
+  `InconsistentGroupProtocolException` because consumer-protocol members still hold the group and
+  the broker's `group.consumer.migration.policy` is `disabled` (Kafka 4.2.2 and later). The
+  consumer keeps retrying through the normal reconnect; the line, with `fallbackReason`, `message`
+  and `action`, repeats at most every 5 minutes. Redeploy the integration flow once the
+  consumer-protocol members of the group are gone, or have the broker policy changed.
+
+Restarts with the same static `group.instance.id`:
+
+- a clean stop (undeploy, redeploy) leaves the member registered until the broker's session has
+  expired, but a consumer with the same id takes it over at once: in the tests it delivered again
+  about 0.2 seconds after the start, with no cooldown;
+- after a worker died without closing its consumer, the broker still holds the old member, and the
+  new one gets `poll: UnreleasedInstanceIdException` and one cooldown of 50 seconds plus up to 10
+  seconds. In the tests the first record arrived about 55 seconds after the start; under the classic
+  protocol the new incarnation replaced the old member at once, without a cooldown. A
+  cooldown that repeats means another consumer really uses the same id: see
+  [`poll: FencedInstanceIdException`](#poll-fencedinstanceidexception).
+
+**Back to the classic protocol.** Set **Group Protocol** to *Classic* and redeploy the integration
+flow. Sender channels on metadata version 1.2 to 1.6 get the field with *Update Version*. Channels
+on 1.0 and 1.1 have no per-channel opt-out: they do not have the field and cannot use *Update
+Version* (#219), so they rely on the automatic fallback until they are recreated. There is no
+adapter-wide switch. Each member switches on its next start. While other members still use the
+consumer protocol, a classic member can join the group unless `group.consumer.migration.policy` is
+`disabled`: with `disabled` it is refused from Kafka 4.2.2 on (`consumer.groupProtocol.stranded`
+after a fallback), Kafka 4.0 accepted it. Once the last consumer-protocol member has left, the group
+goes back to classic after about the broker's session plus one classic rebalance, with
+`bidirectional` (the default) or `downgrade`; with `upgrade` it stays a consumer group whose classic
+members keep consuming. The same holds for a rollback of the adapter to 1.6.1.
+
+A rollback to 1.6.1 has one more consequence: the 1.6.1 ESA does not contain metadata line 1.7
+(see `VERSIONING.md`). Every sender channel on line 1.7, that is every channel that got
+**Group Protocol** with *Update Version*, also one switched to *Classic*, and every channel created
+or recreated on 1.7, can then no longer be deployed (`This component … is not supported in Cloud
+Integration profile`). Before switching channels to *Classic* with *Update Version*, decide whether
+a rollback to 1.6.1 must stay possible.
 
 ### `class-warmup.*` at start-up
 

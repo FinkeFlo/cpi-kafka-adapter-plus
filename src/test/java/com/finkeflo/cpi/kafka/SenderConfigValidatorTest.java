@@ -80,6 +80,23 @@ public class SenderConfigValidatorTest {
                 + "while 'Enable Dead Letter Queue' (dlqEnabled) is on, got: ' '");
     }
 
+    /** Group Protocol takes AUTO or CLASSIC in any letter case and with spaces around it (#326). */
+    @Test
+    public void anUnknownGroupProtocolIsRejected() throws Exception {
+        CpiKafkaPlusEndpoint e = endpoint();
+        e.setGroupProtocol("KIP848");
+        assertRejected(() -> SenderConfigValidator.validate(e), "'Group Protocol' (groupProtocol) must be AUTO "
+                + "(Automatic) or CLASSIC (Classic), got: 'KIP848'");
+        e.setGroupProtocol(" ");
+        assertRejected(() -> SenderConfigValidator.validate(e), "'Group Protocol' (groupProtocol) must be AUTO "
+                + "(Automatic) or CLASSIC (Classic), got: ' '");
+
+        for (String accepted : new String[] {"AUTO", "CLASSIC", "classic ", " auto"}) {
+            e.setGroupProtocol(accepted);
+            Assert.assertEquals(accepted, "", capture(() -> SenderConfigValidator.validate(e)));
+        }
+    }
+
     /** Every pause is capped at 900 s; a longer configured one used to be cut without a word (#255). */
     @Test
     public void aCooldownAboveTheCapIsLoggedAsClamped() throws Exception {

@@ -69,6 +69,12 @@ For detailed security setup, see [Authentication](security/authentication.md).
 | `drainEnabled` | `false` | Poll repeatedly until the topic is empty. Ignored when `consumptionMode=STREAMING`. Requires `commitStrategy=BATCH_COMPLETE`; with `AUTO` the channel does not start. |
 | `minBacklogToDrain` | `0` | Minimum records in an extra drain poll required to continue draining; `0` drains until empty. |
 
+**Group Membership**
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `groupProtocol` | `AUTO` | Protocol the consumer joins its consumer group with (UI: "Group Protocol"): `AUTO` (UI: "Automatic") uses the consumer group protocol (KIP-848) and falls back to the classic protocol once if the broker rejects it; `CLASSIC` always uses the classic protocol. Choose `CLASSIC` for a broker or managed Kafka service without KIP-848 support that the fallback does not detect, or to roll a channel back. Any other value fails the deployment. Available from metadata version 1.7; channels on an older version have no such field and get `AUTO`. |
+
 ### Message Handling
 
 **Message Value**

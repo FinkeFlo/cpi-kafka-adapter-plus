@@ -52,14 +52,21 @@ final class RebalanceLogger implements ConsumerRebalanceListener {
     /**
      * Optional hook invoked on rebalance transitions so pending offsets can be
      * committed while partitions are still owned (revoke) or dropped when they are
-     * lost. Kept separate from the logging concern and free of any
-     * {@code KafkaConsumer} dependency so this listener stays unit-testable.
+     * lost, and the consumer learns that it has joined its group (assign). Kept
+     * separate from the logging concern and free of any {@code KafkaConsumer}
+     * dependency so this listener stays unit-testable.
      */
     interface RebalanceCommitHook {
         /** Commit pending offsets for partitions being revoked (still owned here). */
         void onRevoked(Collection<TopicPartition> partitions);
         /** Drop pending offsets for partitions that were lost (cannot be committed). */
         void onLost(Collection<TopicPartition> partitions);
+        /**
+         * The member joined its group with these partitions, which may be none: an idle member of
+         * a group with fewer partitions than members has joined too.
+         */
+        default void onAssigned(Collection<TopicPartition> partitions) {
+        }
     }
 
     private final String groupId;
@@ -91,6 +98,9 @@ final class RebalanceLogger implements ConsumerRebalanceListener {
         LOG.error("[CPI-KAFKA-PLUS-DIAG] rebalance: partitions ASSIGNED count={} partitions={} group='{}' topic='{}'",
                 partitions != null ? partitions.size() : 0,
                 formatPartitions(partitions), groupId, topic);
+        if (commitHook != null && partitions != null) {
+            commitHook.onAssigned(partitions);
+        }
     }
 
     @Override
