@@ -371,6 +371,20 @@ The message gives the UI label and the parameter name, e.g. `'Batch Send Mode' (
 
 These channels did not work before either; fix the value and redeploy.
 
+### A channel does not start: "does not know the parameter"
+
+The deployment fails with
+`… because of The deployed Kafka Adapter Plus <version> does not know the parameter <name>. …`,
+and the trace has `endpoint.parameters.unknown`. The integration flow was saved with a newer adapter
+version than the one deployed on the tenant, which therefore receives a parameter it does not have yet.
+The adapter in the package then shows an update, for example `DEPLOYED | v1.6.1 -> v1.7.0`. Deploy the adapter first, then
+deploy the integration flow again ([VERSIONING.md, iron rule 6](../VERSIONING.md#iron-rules)).
+
+An adapter older than the version that introduced this message reports Camel's own error instead:
+`Failed to resolve endpoint: cpi-kafka-plus://… due to: There are 1 parameters that couldn't be set on the
+endpoint. … Unknown parameters=[{removeConfluentHeader=false}]`. The monitor usually cuts it off before
+the parameter name; the tenant trace has the full line.
+
 ### Nothing from the adapter in the trace at all
 
 Check the marker spelling first, then whether the flow ran at all. A *successful* send now produces

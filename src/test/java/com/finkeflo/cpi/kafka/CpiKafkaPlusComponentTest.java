@@ -208,6 +208,36 @@ public class CpiKafkaPlusComponentTest {
     }
 
     @Test
+    public void testUnknownParametersNamedBeforeTheUri() throws Exception {
+        try (DefaultCamelContext ctx = new DefaultCamelContext()) {
+            ctx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());
+            ctx.addRoutes(new org.apache.camel.builder.RouteBuilder() {
+                @Override
+                public void configure() {
+                    from("cpi-kafka-plus:my-topic?bootstrapServers=localhost:9092&groupId=g1"
+                            + "&futureOption=false&anotherOption=1").routeId("r1").to("log:out");
+                }
+            });
+            try {
+                ctx.start();
+                Assert.fail("an unknown parameter must fail the route");
+            } catch (org.apache.camel.FailedToCreateRouteException e) {
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains(" because of The deployed Kafka Adapter Plus "
+                        + "does not know the parameters anotherOption, futureOption."));
+                Assert.assertFalse(e.getMessage(), e.getMessage().contains("Failed to resolve endpoint"));
+                Assert.assertTrue(e.getCause() instanceof UnknownParameterException);
+            }
+        }
+    }
+
+    @Test
+    public void testUnknownParameterMessageNamesRuntimeVersion() {
+        Assert.assertTrue(CpiKafkaPlusComponent.unknownParametersMessage(
+                new java.util.TreeSet<>(java.util.Collections.singleton("removeConfluentHeader")), "1.4.0")
+                .startsWith("The deployed Kafka Adapter Plus 1.4.0 does not know the parameter removeConfluentHeader."));
+    }
+
+    @Test
     public void testJsonSchemaValidationDefaults() {
         CpiKafkaPlusEndpoint endpoint = new CpiKafkaPlusEndpoint();
         Assert.assertFalse("JSON Schema validation should be disabled by default", endpoint.isJsonSchemaValidation());
