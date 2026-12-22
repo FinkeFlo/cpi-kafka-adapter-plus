@@ -570,10 +570,8 @@ public class CpiKafkaPlusEndpoint extends DefaultPollingEndpoint {
         // deployment instead of waiting a full polling interval. Without this, long
         // intervals (e.g. 600s) leave the consumer group EMPTY for that full duration
         // after IFlow start.
-        // Scheduler-Takt = min(pollingIntervalSeconds, Keep-Alive-Takt). Bei langen
-        // Intervallen tickt poll() alle 60 s und treibt zwischen den Emit-Zyklen das
-        // Kafka-Group-Protokoll (Keep-Alive-Poll). pollingIntervalSeconds bleibt das
-        // Emit-Intervall — die Drain-/Batch-Logik laeuft weiterhin nur alle X s.
+        // In SCHEDULED, keep the group moving between emits. The consumer checks
+        // pollingIntervalSeconds against the end of the previous emit cycle.
         if (isStreamingMode()) {
             // STREAMING: greedy scheduling. As long as a poll() returns records the scheduler
             // fires the next poll() IMMEDIATELY (no delay) -> continuous consumption with minimal

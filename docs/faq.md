@@ -93,20 +93,23 @@ committed will be redelivered to whichever consumer takes over the partition.
 
 ### The consumer leaves its group between polls — what causes this?
 
-This is caused by `max.poll.interval.ms` being shorter than the configured
-**Polling Interval (Seconds)**. The adapter automatically sets `max.poll.interval.ms`
+If member IDs change about once a minute and lag stays flat, first check for a
+[join that never completes](troubleshooting.md#consumer-rejoins-about-every-minute-and-lag-does-not-fall).
+Scheduled consumers now wait at most 10 seconds between scheduler ticks so a pending join can finish
+within the 30-second session timeout.
+
+A separate cause is a long gap between polls. The adapter automatically sets `max.poll.interval.ms`
 to `pollingIntervalSeconds + 10 min` (10 min with *Streaming (Continuous)*) so the consumer
 keeps its group membership between polls. A consumer that does not call `poll()` within
 `max.poll.interval.ms` gives its membership up. With static membership, which the adapter uses
 whenever it knows the worker (`CF_INSTANCE_INDEX`, else the host name), it sends no `LeaveGroup`
-but stops sending heartbeats, and the broker removes it after `session.timeout.ms` (30 s). If you
-see unexpected rebalances, verify that `pollingIntervalSeconds` is within the supported range
-(1 – 21600).
+but stops sending heartbeats, and the broker removes it after `session.timeout.ms` (30 s).
 
-Processing the records of a poll does not exceed it either: the adapter starts no record, batch
+To leave time for processing, the adapter starts no record, batch
 or retry later than halfway through `max.poll.interval.ms` after a poll and leaves the rest to the
 next poll (see [Dead Letter Queue](features/dead-letter-queue.md#retries-and-maxpollintervalms)).
-Only a single integration flow call that takes longer than that half can still exceed it.
+A slow integration flow call can still run past the limit. Check `consumer.poll.intervalExceeded`
+and leave room for processing and commits when setting downstream timeouts.
 
 ### After an undeploy, why do the partitions stay with the old consumer for 30 seconds?
 

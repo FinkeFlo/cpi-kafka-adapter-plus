@@ -35,7 +35,7 @@ For detailed security setup, see [Authentication](security/authentication.md).
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `consumptionMode` | `SCHEDULED` | `SCHEDULED` polls every `pollingIntervalSeconds`. `STREAMING` uses greedy scheduling: while a poll returns records the next poll fires immediately (continuous, minimal latency), falling back to a heartbeat cadence of `batchTimeout` + 1 s when idle. In `STREAMING`, `pollingIntervalSeconds` and `drainEnabled` are ignored. |
+| `consumptionMode` | `SCHEDULED` | `SCHEDULED` waits at least `pollingIntervalSeconds` between processing cycles. `STREAMING` uses greedy scheduling: while a poll returns records the next poll fires immediately (continuous, minimal latency), falling back to a heartbeat cadence of `batchTimeout` + 1 s when idle. In `STREAMING`, `pollingIntervalSeconds` and `drainEnabled` are ignored. |
 
 **Offsets & Commit**
 
@@ -48,7 +48,7 @@ For detailed security setup, see [Authentication](security/authentication.md).
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `pollingIntervalSeconds` | `5` | Time in seconds between poll cycles. Range: 1–21600. Ignored when `consumptionMode=STREAMING`. |
+| `pollingIntervalSeconds` | `5` | Minimum wait in seconds from the end of one processing cycle to the start of the next. Range: 1–21600. Above 10 s the scheduler uses a [10 s fixed delay with keep-alive polls](features/batch-processing.md#scheduled-default). Ignored when `consumptionMode=STREAMING`. |
 | `maxPollRecords` | `500` | Maximum records fetched per `kafkaConsumer.poll()` call. |
 | `batchTimeout` | `5000` | Maximum time in milliseconds `kafkaConsumer.poll()` blocks waiting for the broker to return records. Only affects idle behaviour (empty topic); when records are available `poll()` returns immediately. |
 
