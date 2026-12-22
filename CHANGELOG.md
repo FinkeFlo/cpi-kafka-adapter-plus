@@ -7,6 +7,10 @@ and the project follows [Semantic Versioning](https://semver.org/). See
 [VERSIONING.md](https://github.com/finkeflo/cpi-kafka-adapter-plus/blob/main/VERSIONING.md) for how the adapter version maps to SAP CPI
 iFlow compatibility.
 
+## [Unreleased]
+### Fixed
+- A channel with a parameter the deployed adapter does not know, which happens when the integration flow was saved with a newer adapter version than the one deployed on the tenant, now fails its deployment with `… because of The deployed Kafka Adapter Plus <version> does not know the parameter <name>. …` and the log line `endpoint.parameters.unknown`. Camel's own message put the full endpoint URI twice in front of the parameter name, so the error in the CPI monitor was cut off before it named the parameter, and only the tenant trace showed it. The channel fails as before; only the message changes. A runtime shows the new message from this version on, so an older deployed adapter still reports Camel's message.
+
 ## [1.6.1] - 2026-12-15
 ### Added
 - Sender: the tenant trace reports repeated rebalance failures (`consumer.rebalance.failing`), excessive gaps between polls (`consumer.poll.intervalExceeded`) and a poll still running at shutdown (`consumer.stop.pollStillRunning`). See issue #325.

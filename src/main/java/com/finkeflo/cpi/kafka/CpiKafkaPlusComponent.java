@@ -64,6 +64,32 @@ public class CpiKafkaPlusComponent extends DefaultComponent {
     }
 
     /**
+     * Camel's own error for a parameter this runtime does not know starts with the full endpoint URI,
+     * twice, so the deployment error in the CPI monitor is cut off before it names the parameter. The usual
+     * cause is a channel saved with a newer adapter version than the one deployed on the tenant.
+     */
+    @Override
+    protected void validateParameters(String uri, Map<String, Object> parameters, String optionPrefix) {
+        if (optionPrefix == null && parameters != null && !parameters.isEmpty()) {
+            String runtimeVersion = OsgiBundleInfo.of(CpiKafkaPlusComponent.class).getVersion();
+            Set<String> names = new TreeSet<>(parameters.keySet());
+            AdapterDiagnostics.error(LOG, AdapterDiagnostics.event("endpoint.parameters.unknown")
+                    .with("parameters", String.join(",", names))
+                    .with("runtimeVersion", runtimeVersion));
+            throw new UnknownParameterException(uri, unknownParametersMessage(names, runtimeVersion));
+        }
+        super.validateParameters(uri, parameters, optionPrefix);
+    }
+
+    static String unknownParametersMessage(Set<String> names, String runtimeVersion) {
+        String version = runtimeVersion == null ? "" : " " + runtimeVersion;
+        return "The deployed Kafka Adapter Plus" + version + " does not know the parameter"
+                + (names.size() == 1 ? " " : "s ") + String.join(", ", names)
+                + ". The channel was most likely saved with a newer adapter version than the one deployed on this"
+                + " tenant: deploy the adapter of that version first, then deploy the integration flow again.";
+    }
+
+    /**
      * Trims the value of every number and switch option before Camel binds it. Text values are bound
      * as they are: the endpoint's setters trim those where a space can never be meant, and leave the
      * others, such as the consumer group ID, exactly as configured.
