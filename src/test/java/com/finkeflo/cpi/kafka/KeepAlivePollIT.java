@@ -22,14 +22,15 @@ package com.finkeflo.cpi.kafka;
 
 import static org.awaitility.Awaitility.await;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +44,6 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.MemberDescription;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.TopicPartition;
@@ -104,6 +104,9 @@ public class KeepAlivePollIT {
             await().atMost(Duration.ofSeconds(15))
                     .pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        // Each tick is made an emit: one fetch need not return both records, and
+                        // an emit with an assignment restarts the 3600 s interval.
+                        forceNextEmit(consumer1);
                         pollMethod.invoke(consumer1);
                         return captured1.size() >= 2;
                     });
@@ -137,6 +140,7 @@ public class KeepAlivePollIT {
             await().atMost(Duration.ofSeconds(15))
                     .pollInterval(Duration.ofMillis(500))
                     .until(() -> {
+                        forceNextEmit(consumer2);
                         pollMethod.invoke(consumer2);
                         return captured2.size() >= 2;
                     });
@@ -213,18 +217,8 @@ public class KeepAlivePollIT {
     }
 
     private CpiKafkaPlusConsumer member(CpiKafkaPlusEndpoint endpoint, String instance) {
-        CpiKafkaPlusConsumer member = new CpiKafkaPlusConsumer(endpoint, exchange -> {}) {
-            @Override
-            Properties buildConsumerProperties() {
-                Properties props = super.buildConsumerProperties();
-                props.put(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, instance);
-                return props;
-            }
-        };
-        member.setInitialDelay(0);
-        member.setDelay(CpiKafkaPlusConsumer.computeSchedulerDelaySeconds(endpoint.getPollingIntervalSeconds()) * 1000);
-        member.setUseFixedDelay(true);
-        return member;
+        return AdapterMember.scheduled(endpoint, instance, exchange -> {}, null,
+                Collections.<String, Object>emptyMap());
     }
 
     private static long committed(Admin admin, String group, TopicPartition partition) throws Exception {
@@ -254,5 +248,12 @@ public class KeepAlivePollIT {
             }
         };
         return new CpiKafkaPlusConsumer(endpoint, capturingProcessor);
+    }
+
+    /** Makes the next tick an emit cycle, as if the polling interval had passed. */
+    private static void forceNextEmit(CpiKafkaPlusConsumer consumer) throws Exception {
+        Field lastEmit = CpiKafkaPlusConsumer.class.getDeclaredField("lastEmitTimeMs");
+        lastEmit.setAccessible(true);
+        lastEmit.setLong(consumer, 0L);
     }
 }

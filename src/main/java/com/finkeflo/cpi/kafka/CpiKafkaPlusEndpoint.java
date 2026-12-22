@@ -143,6 +143,13 @@ public class CpiKafkaPlusEndpoint extends DefaultPollingEndpoint {
                     + "of count. Default 0 means drain until topic is completely empty.")
     private int minBacklogToDrain = 0;
 
+    @UriParam(label = "consumer", defaultValue = "CLASSIC", enums = "AUTO,CLASSIC",
+            description = "Sender only. Consumer group protocol: AUTO joins with the consumer group protocol "
+                    + "(KIP-848) and falls back to the classic protocol once if the broker rejects "
+                    + "it; CLASSIC always uses the classic protocol. Channels on a metadata version without "
+                    + "the field stay on CLASSIC.")
+    private String groupProtocol = "CLASSIC";
+
     @UriParam(label = "consumer",
             description = "Maximum data the broker returns per partition per poll, in kilobytes. "
                     + "Default: 1024 KB (1 MB). Increase when 'Drain Backlog' is enabled and polls return "
@@ -732,6 +739,9 @@ public class CpiKafkaPlusEndpoint extends DefaultPollingEndpoint {
 
     public int getMinBacklogToDrain() { return minBacklogToDrain; }
     public void setMinBacklogToDrain(int minBacklogToDrain) { this.minBacklogToDrain = minBacklogToDrain; }
+
+    public String getGroupProtocol() { return groupProtocol; }
+    public void setGroupProtocol(String groupProtocol) { this.groupProtocol = groupProtocol; }
 
     public int getMaxPartitionFetchSizeKb() { return maxPartitionFetchSizeKb; }
     public void setMaxPartitionFetchSizeKb(int maxPartitionFetchSizeKb) { this.maxPartitionFetchSizeKb = maxPartitionFetchSizeKb; }

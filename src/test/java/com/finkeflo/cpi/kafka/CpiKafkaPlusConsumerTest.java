@@ -20,6 +20,7 @@
  */
 package com.finkeflo.cpi.kafka;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -39,12 +40,15 @@ import org.apache.camel.support.DefaultExchange;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.MockConsumer;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.SslAuthenticationException;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -639,6 +643,121 @@ public class CpiKafkaPlusConsumerTest {
                     2_400_000, props.get(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG));
             ctx.stop();
         }
+    }
+
+    @Test
+    public void classicPropertiesAreUnchanged() throws Exception {
+        Properties p = consumerWith(GroupProtocol.CLASSIC).buildConsumerProperties();
+
+        Assert.assertEquals("org.apache.kafka.clients.consumer.CooperativeStickyAssignor",
+                p.get(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG));
+        Assert.assertEquals(30000, p.get(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG));
+        Assert.assertEquals(10000, p.get(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG));
+        Assert.assertFalse("the Classic path relies on the client default and sets no group.protocol",
+                p.containsKey(ConsumerConfig.GROUP_PROTOCOL_CONFIG));
+        Assert.assertFalse(p.containsValue("classic"));
+    }
+
+    @Test
+    public void propertiesWithoutSelectorAreClassic() throws Exception {
+        CpiKafkaPlusConsumer consumer = new CpiKafkaPlusConsumer(protocolTestEndpoint(), null);
+
+        Assert.assertEquals(consumerWith(GroupProtocol.CLASSIC).buildConsumerProperties(),
+                consumer.buildConsumerProperties());
+        Assert.assertEquals(GroupProtocol.CLASSIC, consumer.currentGroupProtocol());
+    }
+
+    @Test
+    public void consumerPropertiesOmitClassicOnlyKeys() throws Exception {
+        Properties p = consumerWith(GroupProtocol.CONSUMER).buildConsumerProperties();
+        Assert.assertEquals("consumer", p.get(ConsumerConfig.GROUP_PROTOCOL_CONFIG));
+        Assert.assertFalse(p.containsKey(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG));
+        Assert.assertFalse(p.containsKey(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG));
+        Assert.assertFalse(p.containsKey(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG));
+        // Static membership stays: KIP-848 supports group.instance.id. The suffix comes from the
+        // environment (CF_INSTANCE_INDEX / HOSTNAME), like in testStaticMembershipPropAddedWhenSuffixAvailable.
+        String suffix = NodeIdentity.memberSuffix();
+        if (suffix != null) {
+            Assert.assertEquals("protocol-group-" + suffix, p.get(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG));
+        } else {
+            Assert.assertNull(p.get(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG));
+        }
+    }
+
+    @Test
+    public void consumerPropertiesBuildAKafkaConsumer() throws Exception {
+        Properties p = consumerWith(GroupProtocol.CONSUMER).buildConsumerProperties();
+        // Production always runs with a static id; the test JVM may have no member suffix.
+        p.putIfAbsent(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, "protocol-group-0");
+        // The consumer protocol rejects the Classic-only keys with a ConfigException; constructing
+        // the client validates the whole set without contacting a broker.
+        KafkaConsumer<byte[], byte[]> client = new KafkaConsumer<>(p,
+                new ByteArrayDeserializer(), new ByteArrayDeserializer());
+        client.close(Duration.ZERO);
+    }
+
+    @Test
+    public void testHookReplacesTheSelector() throws Exception {
+        CpiKafkaPlusConsumer consumer = consumerWith(GroupProtocol.CONSUMER);
+        Assert.assertEquals(GroupProtocol.CONSUMER, consumer.currentGroupProtocol());
+        consumer.useGroupProtocolForTest(GroupProtocol.CLASSIC);
+        Assert.assertEquals(GroupProtocol.CLASSIC, consumer.currentGroupProtocol());
+    }
+
+    @Test
+    public void onlyExplicitAutoStartsWithConsumerProtocol() throws Exception {
+        // A channel on metadata 1.0 to 1.6 has no Group Protocol field and gets the endpoint default.
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(protocolTestEndpoint()));
+
+        CpiKafkaPlusEndpoint auto = protocolTestEndpoint("&groupProtocol=AUTO");
+        Assert.assertEquals("AUTO", auto.getGroupProtocol());
+        Assert.assertEquals(GroupProtocol.CONSUMER, CpiKafkaPlusConsumer.initialGroupProtocol(auto));
+
+        CpiKafkaPlusEndpoint unset = new CpiKafkaPlusEndpoint();
+        unset.setGroupProtocol(null);
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(unset));
+
+        CpiKafkaPlusEndpoint classic = new CpiKafkaPlusEndpoint();
+        classic.setGroupProtocol("classic ");
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(classic));
+    }
+
+    @Test
+    public void initialGroupProtocolIsClassicWhenChosen() throws Exception {
+        CpiKafkaPlusEndpoint endpoint = protocolTestEndpoint("&groupProtocol=classic");
+        Assert.assertEquals("classic", endpoint.getGroupProtocol());
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(endpoint));
+    }
+
+    private DefaultCamelContext protocolCtx;
+
+    @After
+    public void stopProtocolCtx() {
+        if (protocolCtx != null) {
+            protocolCtx.stop();
+            protocolCtx = null;
+        }
+    }
+
+    private CpiKafkaPlusEndpoint protocolTestEndpoint() {
+        return protocolTestEndpoint("");
+    }
+
+    private CpiKafkaPlusEndpoint protocolTestEndpoint(String extraParams) {
+        if (protocolCtx == null) {
+            protocolCtx = new DefaultCamelContext();
+            protocolCtx.addComponent("cpi-kafka-plus", new CpiKafkaPlusComponent());
+            protocolCtx.start();
+        }
+        return (CpiKafkaPlusEndpoint) protocolCtx.getEndpoint(
+                "cpi-kafka-plus:test-topic?bootstrapServers=localhost:9092&groupId=protocol-group"
+                        + "&securityProtocol=PLAINTEXT" + extraParams);
+    }
+
+    private CpiKafkaPlusConsumer consumerWith(GroupProtocol protocol) {
+        CpiKafkaPlusConsumer consumer = new CpiKafkaPlusConsumer(protocolTestEndpoint(), null);
+        consumer.useGroupProtocolForTest(protocol);
+        return consumer;
     }
 
     // --- Helper methods ---

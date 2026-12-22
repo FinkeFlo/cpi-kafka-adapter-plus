@@ -14,3 +14,4 @@ metadata-sender-1.4.0.xml=b0ac39597e34cb6ff6c37a66f5fda25b2e5c844ab0f8d8a2ca1a16
 metadata-receiver-1.4.0.xml=bf16bb636c5d84e21088804604e0874ad1ae6489ff07a0760a51c79ba39c1d54
 metadata-sender-1.5.0.xml=13c109d015c0e6811eaf9748f39acee2d4034a596b56a6d3abd8a9cf1cf70c37
 metadata-receiver-1.5.0.xml=03e8e74cb18cdc60b79aeff23c57d68da3f6cf43ca8add1211480a6e08e8ea02
+metadata-sender-1.6.0.xml=2183fb42264cc85f430b3513eddc26eda591f012f000e48481801c2c08501289

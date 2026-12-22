@@ -137,8 +137,10 @@ public class CauseChainTest {
     public void pollFailureClassifierEnds() {
         Assert.assertNull(PollFailureClassifier.findNonRetryablePollFailureCause(cycle()));
         Assert.assertNull(PollFailureClassifier.findNonRetryablePollFailureCause(new SelfCaused()));
-        Assert.assertFalse(PollFailureClassifier.isFencedInstanceIdFailure(cycle()));
-        Assert.assertFalse(PollFailureClassifier.isFencedInstanceIdFailure(new SelfCaused()));
+        Assert.assertNull(PollFailureClassifier.findFencedCause(cycle(), GroupProtocol.CONSUMER));
+        Assert.assertNull(PollFailureClassifier.findFencedCause(new SelfCaused(), GroupProtocol.CONSUMER));
+        Assert.assertNull(PollFailureClassifier.findClientFailedCause(cycle(), GroupProtocol.CONSUMER));
+        Assert.assertNull(PollFailureClassifier.findClientFailedCause(new SelfCaused(), GroupProtocol.CONSUMER));
     }
 
     @Test(timeout = TIMEOUT_MS)

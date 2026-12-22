@@ -66,6 +66,7 @@ final class UiLabels {
         put("fetchMaxWaitMs", "Fetch Max Wait (ms)");
         put("drainEnabled", "Drain Backlog");
         put("minBacklogToDrain", "Min Backlog to Drain");
+        put("groupProtocol", "Group Protocol");
         put("batchMode", "Batch Mode");
         put("batchSize", "Max Records per IFlow Run (MPL)");
         put("batchOutputFormat", "Batch Output Format");

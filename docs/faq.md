@@ -104,6 +104,8 @@ keeps its group membership between polls. A consumer that does not call `poll()`
 `max.poll.interval.ms` gives its membership up. With static membership, which the adapter uses
 whenever it knows the worker (`CF_INSTANCE_INDEX`, else the host name), it sends no `LeaveGroup`
 but stops sending heartbeats, and the broker removes it after `session.timeout.ms` (30 s).
+Under the optional consumer group protocol, the broker's
+`group.consumer.session.timeout.ms` (default 45 s) takes the place of the 30 seconds.
 
 To leave time for processing, the adapter starts no record, batch
 or retry later than halfway through `max.poll.interval.ms` after a poll and leaves the rest to the
@@ -111,7 +113,7 @@ next poll (see [Dead Letter Queue](features/dead-letter-queue.md#retries-and-max
 A slow integration flow call can still run past the limit. Check `consumer.poll.intervalExceeded`
 and leave room for processing and commits when setting downstream timeouts.
 
-### After an undeploy, why do the partitions stay with the old consumer for 30 seconds?
+### After an undeploy, why do the partitions stay with the old consumer until its session expires?
 
 Because of static membership, the consumer sends no `LeaveGroup` when the integration flow stops:
 kafka-clients 4.4.0 sends it only for a member without `group.instance.id`. The broker keeps the
@@ -119,9 +121,24 @@ member's partitions until `session.timeout.ms` (30 s) has passed. A consumer tha
 same `group.instance.id` within that time, for example after a quick redeploy, gets them back
 without a rebalance; otherwise the group rebalances after 30 s and the other members take over.
 
+This describes the classic protocol (**Group Protocol** = *Classic*). Under the consumer group
+protocol, the consumer does leave temporarily when it stops, but the
+broker keeps a static member registered until its `group.consumer.session.timeout.ms` (default
+45 s) has passed. A consumer with the same `group.instance.id` takes over at once; otherwise the
+other members get the partitions after about 45 s.
+
 The same `group.instance.id` is also why two integration flows must not share a
 **Consumer Group ID**: see
 [`poll: FencedInstanceIdException`](troubleshooting.md#poll-fencedinstanceidexception).
+
+### Which group protocol does the consumer use, and how do I go back to the classic one?
+
+The sender uses *Classic* by default, including after an adapter update. To opt into KIP-848,
+set **Group Protocol** to *Automatic* (metadata version 1.7) and redeploy the integration flow.
+If the broker rejects KIP-848, the sender falls back to Classic once per start. The tenant trace
+shows the selected protocol (`consumer.groupProtocol.selected`) and any fallback reason
+(`consumer.groupProtocol.fallback`). To switch back, select *Classic* and redeploy. See
+[The consumer group protocol (KIP-848)](troubleshooting.md#the-consumer-group-protocol-kip-848).
 
 ---
 
