@@ -7,6 +7,10 @@ and the project follows [Semantic Versioning](https://semver.org/). See
 [VERSIONING.md](https://github.com/finkeflo/cpi-kafka-adapter-plus/blob/main/VERSIONING.md) for how the adapter version maps to SAP CPI
 iFlow compatibility.
 
+## [Unreleased]
+### Dependencies
+- `lz4-java` (`at.yawk.lz4`) 1.12.1 → 1.16.0, `zstd-jni` 1.5.7-25 → 1.6.0-2 and `jackson-databind`/`jackson-core` 2.22.4 → 2.23.0, all shipped in the adapter bundle; `kafka-schema-registry-client` and `kafka-avro-serializer` 7.9.10 → 7.9.11, `commons-lang3` 3.21.0 → 3.22.0, `awaitility` 4.3.0 → 4.4.0 and `maven-surefire-plugin`/`maven-failsafe-plugin` 3.6.1 → 3.7.0 for the tests, and `license-maven-plugin` 2.7.1 → 2.10.1 for the build. lz4-java 1.14.0 makes its pure-Java decompressors, which the adapter bundle uses, reject the malformed blocks that the native lz4 1.11 decoder rejects; LZ4 data written by a Kafka client is not affected. 1.15.0 and 1.16.0 speed up the pure-Java decompressors and change `LZ4FrameInputStream` and `LZ4FrameOutputStream`, which Kafka does not use; 1.15.0 is a multi-release JAR whose only Java 9 class, `ByteArrays`, falls back to a portable implementation with the same results where the Java 9 variant is not picked up. The native libraries of lz4-java are never loaded by the adapter bundle. Jackson 2.23.0 brings bug fixes; the UTF-8 checks added to jackson-core apply to byte input, while the adapter hands Jackson only decoded strings. Replaces Dependabot #324, #317 and the earlier takeover #316.
+
 ## [1.6.1] - 2026-12-15
 ### Added
 - Sender: the tenant trace reports repeated rebalance failures (`consumer.rebalance.failing`), excessive gaps between polls (`consumer.poll.intervalExceeded`) and a poll still running at shutdown (`consumer.stop.pollStillRunning`). See issue #325.
