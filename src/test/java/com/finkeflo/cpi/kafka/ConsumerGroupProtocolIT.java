@@ -85,9 +85,7 @@ import io.confluent.kafka.serializers.KafkaAvroSerializer;
 /**
  * The acceptance criteria of the consumer group protocol (KIP-848, issue #326) with the real sender
  * against real brokers: Kafka 3.9 (the shared Confluent 7.9.5 container), Kafka 4.0 and Kafka 4.4.
- * Members that should run the consumer protocol are held on it with {@link AdapterMember}, because
- * the ITs build their endpoints with Group Protocol = Classic by default; members that stand for a
- * running Classic group are held on Classic.
+ * Endpoints opt into AUTO. Members representing an existing Classic group force Classic.
  *
  * <p>Tests share one Kafka 4.4 broker with {@link KafkaTestInfrastructure#FAST_GROUP_TIMEOUTS}
  * (consumer-group session 10 s, heartbeat 2 s) and use their own topic and group; brokers whose
@@ -245,7 +243,6 @@ public class ConsumerGroupProtocolIT {
         produce(bootstrap, topic, 1, "a", 5);
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
-        // Held on Classic: the default is the consumer protocol, and this member stands for the running Classic group.
         AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"),
                 GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
         AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
@@ -305,7 +302,6 @@ public class ConsumerGroupProtocolIT {
         produce(bootstrap, topic, 1, "a", 5);
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
-        // Held on Classic: the default is the consumer protocol, and this member stands for the running Classic group.
         AdapterMember classic = AdapterMember.scheduled(endpoint, group + "-classic", deliveries.processor("classic"),
                 GroupProtocol.CLASSIC, Collections.<String, Object>emptyMap());
         AdapterMember consumer = consumerMember(endpoint, group + "-consumer", deliveries.processor("consumer"));
@@ -461,7 +457,6 @@ public class ConsumerGroupProtocolIT {
                 Thread.sleep(15_000L);
             }
         });
-        // Forced either way: the Classic reference run must not take the consumer-protocol default.
         GroupProtocol forced = protocol;
         result.a = AdapterMember.scheduled(endpoint, group + "-a", slow, forced, Collections.<String, Object>emptyMap());
         result.b = AdapterMember.scheduled(endpoint, group + "-b", result.deliveries.processor("b"), forced,
@@ -767,7 +762,9 @@ public class ConsumerGroupProtocolIT {
         CpiKafkaPlusEndpoint endpoint = endpoint(bootstrap, topic, group, Collections.<String, String>emptyMap());
         Deliveries deliveries = new Deliveries();
         String instanceId = group + "-m";
-        AdapterMember member = consumerMember(endpoint, instanceId, deliveries.processor("m"));
+        // Forced, because buildConsumerProperties() runs before start(), which selects AUTO's protocol.
+        AdapterMember member = AdapterMember.scheduled(endpoint, instanceId, deliveries.processor("m"),
+                GroupProtocol.CONSUMER, Collections.<String, Object>emptyMap());
         try (Admin admin = admin(bootstrap)) {
             // The old incarnation: a client with the adapter's own consumer-protocol properties in a child
             // JVM that is killed, as a crashed node is: no leave heartbeat, no heartbeat at all. A close
@@ -1401,6 +1398,7 @@ public class ConsumerGroupProtocolIT {
         params.put("commitStrategy", "BATCH_COMPLETE");
         params.put("pollingIntervalSeconds", "1");
         params.put("batchTimeout", "1000");
+        params.put("groupProtocol", "AUTO");
         params.putAll(extra);
         return (CpiKafkaPlusEndpoint) ctx.getEndpoint(
                 KafkaTestInfrastructure.buildEndpointUri(bootstrap, topic, group, params));
@@ -1408,7 +1406,7 @@ public class ConsumerGroupProtocolIT {
 
     private static AdapterMember consumerMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
             Processor processor) {
-        return AdapterMember.scheduled(endpoint, instanceId, processor, GroupProtocol.CONSUMER,
+        return AdapterMember.scheduled(endpoint, instanceId, processor, null,
                 Collections.<String, Object>emptyMap());
     }
 
@@ -1431,7 +1429,7 @@ public class ConsumerGroupProtocolIT {
     /** A consumer-protocol member without a scheduler: the test calls {@code poll()} itself. */
     private static AdapterMember manualMember(CpiKafkaPlusEndpoint endpoint, String instanceId,
             Processor processor) {
-        AdapterMember member = new AdapterMember(endpoint, instanceId, processor, GroupProtocol.CONSUMER,
+        AdapterMember member = new AdapterMember(endpoint, instanceId, processor, null,
                 Collections.<String, Object>emptyMap());
         member.setStartScheduler(false);
         return member;

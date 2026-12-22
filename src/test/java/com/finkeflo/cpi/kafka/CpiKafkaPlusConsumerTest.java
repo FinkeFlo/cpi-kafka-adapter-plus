@@ -705,9 +705,9 @@ public class CpiKafkaPlusConsumerTest {
     }
 
     @Test
-    public void defaultGroupProtocolIsConsumer() throws Exception {
+    public void onlyExplicitAutoStartsWithConsumerProtocol() throws Exception {
         // A channel on metadata 1.0 to 1.6 has no Group Protocol field and gets the endpoint default.
-        Assert.assertEquals(GroupProtocol.CONSUMER, CpiKafkaPlusConsumer.initialGroupProtocol(protocolTestEndpoint()));
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(protocolTestEndpoint()));
 
         CpiKafkaPlusEndpoint auto = protocolTestEndpoint("&groupProtocol=AUTO");
         Assert.assertEquals("AUTO", auto.getGroupProtocol());
@@ -715,7 +715,7 @@ public class CpiKafkaPlusConsumerTest {
 
         CpiKafkaPlusEndpoint unset = new CpiKafkaPlusEndpoint();
         unset.setGroupProtocol(null);
-        Assert.assertEquals(GroupProtocol.CONSUMER, CpiKafkaPlusConsumer.initialGroupProtocol(unset));
+        Assert.assertEquals(GroupProtocol.CLASSIC, CpiKafkaPlusConsumer.initialGroupProtocol(unset));
 
         CpiKafkaPlusEndpoint classic = new CpiKafkaPlusEndpoint();
         classic.setGroupProtocol("classic ");

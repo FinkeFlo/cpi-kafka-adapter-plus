@@ -229,7 +229,7 @@
                 </GuiLabels>
                 <AttributeReference>
                     <ReferenceName>groupProtocol</ReferenceName>
-                    <description>Protocol the consumer uses to join its consumer group. 'Automatic' (default) uses the consumer group protocol (KIP-848) and falls back to 'Classic' once if the broker rejects it. 'Classic' always uses the classic group protocol. Choose 'Classic' for a broker or managed Kafka service without KIP-848 support that the automatic fallback does not detect, or to roll a channel back to the previous behavior.</description>
+                    <description>'Classic' (default) keeps the classic group protocol. Choose 'Automatic' to use the consumer group protocol (KIP-848) with a one-time fallback to 'Classic' if the broker rejects it.</description>
                 </AttributeReference>
             </AttributeGroup>
         </Tab>
@@ -1044,7 +1044,7 @@
         <Name>groupProtocol</Name>
         <Usage>false</Usage>
         <DataType>xsd:string</DataType>
-        <Default>AUTO</Default>
+        <Default>CLASSIC</Default>
         <Length/>
         <isparameterized>true</isparameterized>
         <GuiLabels guid="b1000012-0000-0000-0000-000000000001"><Label language="EN">Group Protocol</Label></GuiLabels>

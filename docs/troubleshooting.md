@@ -417,8 +417,8 @@ repeatedly rebalances and offsets stay put, a Classic join may be timing out bef
 receives an assignment. The usual assignment and revocation lines can be absent.
 
 This section applies to a consumer on the classic protocol: **Group Protocol** = *Classic*, or after
-a fallback (`consumer.groupProtocol.fallback`). Under the consumer group protocol, which is the
-default since issue #326, the client sends the heartbeats from its own background thread and the
+a fallback (`consumer.groupProtocol.fallback`). Under the optional consumer group protocol,
+the client sends the heartbeats from its own background thread and the
 broker assigns the partitions; the session timeout is the broker's `group.consumer.session.timeout.ms` (default 45 s), not 30 seconds.
 
 Older versions could wait 60 seconds after a scheduled poll returned with a join pending, longer
@@ -482,9 +482,9 @@ other's transactions (`ProducerFencedException`, error code `KP-TXN-001`).
 
 ### The consumer group protocol (KIP-848)
 
-Since issue #326 the sender joins its consumer group with the consumer group protocol
-(`group.protocol=consumer`) unless **Group Protocol** (`groupProtocol`, metadata version 1.7) is
-*Classic*. The broker assigns the partitions and owns the session and heartbeat timing
+The sender stays on *Classic* unless **Group Protocol** (`groupProtocol`, metadata version 1.7)
+is set to *Automatic*. With KIP-848 (`group.protocol=consumer`), the broker assigns
+the partitions and owns the session and heartbeat timing
 (`group.consumer.session.timeout.ms`, default 45 s); the adapter's CooperativeSticky assignor,
 30-second session and 10-second heartbeat apply to the classic protocol only. These
 `[CPI-KAFKA-PLUS-DIAG]` events tell which protocol a consumer uses:
@@ -552,10 +552,8 @@ Restarts with the same static `group.instance.id`:
   [`poll: FencedInstanceIdException`](#poll-fencedinstanceidexception).
 
 **Back to the classic protocol.** Set **Group Protocol** to *Classic* and redeploy the integration
-flow. Sender channels on metadata version 1.2 to 1.6 get the field with *Update Version*. Channels
-on 1.0 and 1.1 have no per-channel opt-out: they do not have the field and cannot use *Update
-Version* (#219), so they rely on the automatic fallback until they are recreated. There is no
-adapter-wide switch. Each member switches on its next start. While other members still use the
+flow. Channels on metadata versions 1.0 to 1.6 already use Classic and need no change.
+Each member switches on its next start. While other members still use the
 consumer protocol, a classic member can join the group unless `group.consumer.migration.policy` is
 `disabled`: with `disabled` it is refused from Kafka 4.2.2 on (`consumer.groupProtocol.stranded`
 after a fallback), Kafka 4.0 accepted it. Once the last consumer-protocol member has left, the group
@@ -567,7 +565,7 @@ A rollback to 1.6.1 has one more consequence: the 1.6.1 ESA does not contain met
 (see `VERSIONING.md`). Every sender channel on line 1.7, that is every channel that got
 **Group Protocol** with *Update Version*, also one switched to *Classic*, and every channel created
 or recreated on 1.7, can then no longer be deployed (`This component … is not supported in Cloud
-Integration profile`). Before switching channels to *Classic* with *Update Version*, decide whether
+Integration profile`). Before upgrading channels to metadata version 1.7, decide whether
 a rollback to 1.6.1 must stay possible.
 
 ### `class-warmup.*` at start-up

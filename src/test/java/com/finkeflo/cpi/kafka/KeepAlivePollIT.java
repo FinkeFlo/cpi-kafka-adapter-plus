@@ -217,9 +217,7 @@ public class KeepAlivePollIT {
     }
 
     private CpiKafkaPlusConsumer member(CpiKafkaPlusEndpoint endpoint, String instance) {
-        // Held on Classic: these tests cover the pending Classic join of #325, while the default is
-        // the consumer protocol. ConsumerGroupProtocolIT covers the keep-alive under the consumer protocol.
-        return AdapterMember.scheduled(endpoint, instance, exchange -> {}, GroupProtocol.CLASSIC,
+        return AdapterMember.scheduled(endpoint, instance, exchange -> {}, null,
                 Collections.<String, Object>emptyMap());
     }
 

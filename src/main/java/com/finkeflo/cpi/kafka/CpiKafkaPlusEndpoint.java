@@ -143,12 +143,12 @@ public class CpiKafkaPlusEndpoint extends DefaultPollingEndpoint {
                     + "of count. Default 0 means drain until topic is completely empty.")
     private int minBacklogToDrain = 0;
 
-    @UriParam(label = "consumer", defaultValue = "AUTO", enums = "AUTO,CLASSIC",
+    @UriParam(label = "consumer", defaultValue = "CLASSIC", enums = "AUTO,CLASSIC",
             description = "Sender only. Consumer group protocol: AUTO joins with the consumer group protocol "
                     + "(KIP-848) and falls back to the classic protocol once if the broker rejects "
                     + "it; CLASSIC always uses the classic protocol. Channels on a metadata version without "
-                    + "the field get AUTO.")
-    private String groupProtocol = "AUTO";
+                    + "the field stay on CLASSIC.")
+    private String groupProtocol = "CLASSIC";
 
     @UriParam(label = "consumer",
             description = "Maximum data the broker returns per partition per poll, in kilobytes. "

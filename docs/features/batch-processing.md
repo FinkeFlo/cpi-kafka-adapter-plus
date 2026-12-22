@@ -105,7 +105,7 @@ Earlier ticks poll Kafka for up to one second to complete group joins. They paus
 
 The effect matters most for 11 to 19 seconds, where throughput can almost halve. Allow for this when sizing **Max Poll Records** for the incoming rate, or set the interval to 10 seconds or less.
 
-The keep-alive ticks run under either group protocol. Under the consumer group protocol (KIP-848), the default since issue #326, the client sends the heartbeats from its own background thread and the broker assigns the partitions; the keep-alive ticks still pause and rewind newly assigned partitions instead of delivering them, and the timing in the table stays the same. The session timeout is then the broker's `group.consumer.session.timeout.ms` (default 45 s), not the adapter's 30 seconds. With **Group Protocol** = *Classic*, or after a fallback to it, the ticks complete the Classic join as described above. See [The consumer group protocol (KIP-848)](../troubleshooting.md#the-consumer-group-protocol-kip-848).
+The keep-alive ticks run under either group protocol. Under the consumer group protocol (KIP-848), selected via **Group Protocol** = *Automatic*, the client sends the heartbeats from its own background thread and the broker assigns the partitions; the keep-alive ticks still pause and rewind newly assigned partitions instead of delivering them, and the timing in the table stays the same. The session timeout is then the broker's `group.consumer.session.timeout.ms` (default 45 s), not the adapter's 30 seconds. With **Group Protocol** = *Classic*, or after a fallback to it, the ticks complete the Classic join as described above. See [The consumer group protocol (KIP-848)](../troubleshooting.md#the-consumer-group-protocol-kip-848).
 
 ### STREAMING
 
