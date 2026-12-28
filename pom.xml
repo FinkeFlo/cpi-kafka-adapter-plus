@@ -29,7 +29,7 @@
         <adk.version>2.3.0</adk.version>
         <kafka.version>4.4.0</kafka.version>
         <avro.version>1.12.2</avro.version>
-        <jackson.version>2.23.0</jackson.version>
+        <jackson.version>2.23.1</jackson.version>
         <!-- Shared by the runtime linux_amd64 zstd-jni dependency and the test-only darwin_aarch64
              one in the zstd-darwin-aarch64 profile; both must stay on the same version. -->
         <zstd-jni.version>1.6.0-2</zstd-jni.version>
@@ -265,7 +265,7 @@
         <dependency>
             <groupId>org.awaitility</groupId>
             <artifactId>awaitility</artifactId>
-            <version>4.4.0</version>
+            <version>4.4.1</version>
             <scope>test</scope>
         </dependency>
         <dependency>
